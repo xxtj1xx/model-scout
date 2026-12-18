@@ -33,6 +33,7 @@ Item {
     property int group: -1
     property bool fits: false
     property string scope: ""
+    property var pending: null
     property string progress: ""
     property var choices: ({})
     property var expanded: null
@@ -78,8 +79,11 @@ Item {
         if (shell) shell.hide("io.github.xxtj1xx.model-scout")
         else close()
     }
-    function load(q, refresh) {
-        if (catalog.running) return
+    function load(q, refresh, background=false) {
+        if (catalog.running) {
+            if (!background || !pending) pending = {query:q,refresh:refresh,background:background}
+            return
+        }
         expanded = null
         if (q !== scope) {
             db = {rows:[]}
@@ -87,13 +91,13 @@ Item {
             choices = {}
             scope = q
         }
-        libraryMode = false
+        if (!background) libraryMode = false
         progress = "Connecting to Hugging Face…"
         catalog.command = helper.concat(["browse",q]).concat(refresh ? ["refresh"] : [])
         catalog.running = true
     }
     function act(args) {
-        lib = {items:lib.items, busy:true, message:"Working…"}
+        lib = {items:lib.items, busy:true, stopping:args[0]==="stop", message:"Working…"}
         Quickshell.execDetached(helper.concat(args))
     }
     readonly property var filteredRows: {
@@ -129,7 +133,14 @@ Item {
                 } else root.progress = data.progress
             }
         }
-        onExited: code => { if (code) root.progress = "Catalog unavailable" }
+        onExited: code => {
+            if (code) root.progress = "Catalog unavailable"
+            if (root.pending) {
+                let next = root.pending
+                root.pending = null
+                Qt.callLater(() => { if (root.opened) root.load(next.query,next.refresh,next.background) })
+            }
+        }
     }
     Process {
         id: library
@@ -138,7 +149,7 @@ Item {
             onRead: line => {
                 let wasBusy = root.lib.busy
                 root.lib = JSON.parse(line)
-                if (wasBusy && !root.lib.busy) root.load(root.scope,false)
+                if (wasBusy && !root.lib.busy) root.load(root.scope,false,true)
             }
         }
     }
@@ -266,7 +277,10 @@ Item {
                             maximumLength:100
                             selectByMouse:true
                             onAccepted: root.load(text.trim(),false)
-                            onTextEdited: {root.libraryMode=false; if (!text && root.scope) root.load("",false)}
+                            onTextEdited: {
+                                root.libraryMode=false
+                                if (!text.trim() && (root.scope || root.pending)) root.load("",false)
+                            }
                             Label { anchors.fill:parent; visible:!search.text; text:"Filter · Enter searches Hugging Face"; color:root.muted }
                         }
                     }
@@ -358,7 +372,7 @@ Item {
                                 width:parent.width
                                 Repeater {
                                     model:option.modelData.files
-                                    Label { required property var modelData; width:parent.width; text:modelData[0]+" · "+root.amount(modelData[1]); elide:Text.ElideMiddle }
+                                    Label { required property var modelData; width:option.width; text:modelData[0]+" · "+root.amount(modelData[1]); elide:Text.ElideMiddle }
                                 }
                                 Label {
                                     color:option.modelData.rank===2 ? root.warn : root.muted
@@ -395,7 +409,7 @@ Item {
             Action {
                 text:localEntry.item?.running?"Stop":"Start"
                 active:true
-                enabled: !root.lib.busy && (localEntry.item?.running || !!root.hw.runtimes?.includes(localEntry.item?.engine))
+                enabled: localEntry.item?.running ? !root.lib.stopping : !root.lib.busy && !!root.hw.runtimes?.includes(localEntry.item?.engine)
                 onClicked:root.act([localEntry.item.running?"stop":"start",localEntry.uid])
             }
         }
@@ -494,7 +508,7 @@ Item {
             RowLayout {
                 width:parent.width
                 Label { Layout.fillWidth:true; text:line.info.title || line.info.repo; font.bold:true; font.pixelSize:root.s(14); elide:Text.ElideMiddle }
-                Label { text:!root.hw.runtimes?.length ? "BROWSE ONLY" : root.verdicts[line.rank]; color:line.rank===0?root.fg:root.warn; font.bold:true }
+                Label { text:!root.available(line.info.group) ? "BROWSE ONLY" : root.verdicts[line.rank]; color:line.rank===0?root.fg:root.warn; font.bold:true }
             }
             Meter { width:parent.width; fraction:root.hw.free?Math.max(line.bytes/root.hw.free,line.q.device/Math.max(1,root.hw.gpuFree||0)):0 }
             RowLayout {

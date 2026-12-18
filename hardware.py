@@ -35,7 +35,7 @@ def free_gpu(gpu,capacity,mem):
                 used += int((root/"mem_info_gtt_used").read_text())
             return max(0,capacity-used)
         if gpu["unified"]:
-            return max(0,capacity-mem.get("GPUActive",0))
+            return max(0,capacity-mem["GPUActive"])
         if gpu.get("nvidia_uuid") or "nvidia_index" in gpu:
             target = gpu.get("nvidia_uuid") or str(gpu["nvidia_index"])
             value = engines.output("nvidia-smi","--query-gpu=memory.free","--format=csv,noheader,nounits","-i",target)

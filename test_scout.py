@@ -64,6 +64,11 @@ class ScoutTests(unittest.TestCase):
                 self.assertTrue(emit.call_args_list[0].args[0]["stale"])
                 self.assertEqual(emit.call_args_list[0].args[0]["rows"][0]["repo"], "org/test")
 
+    def test_download_deadline(self):
+        self.assertEqual(scout.download_deadline(1),900)
+        self.assertEqual(scout.download_deadline(scout.GIB+1),2048)
+        self.assertEqual(scout.download_deadline(8*scout.GIB),14400)
+
     def test_install_and_pi(self):
         blob = b"GGUFtest"
         sha = hashlib.sha256(blob).hexdigest()
@@ -345,6 +350,110 @@ class ScoutTests(unittest.TestCase):
             row["quants"][0].pop("projector")
         hw=self.machine(runtimes={"vision":True},disk=100*scout.GIB)
         self.assertIn("empty",self.pick(rows,hw))
+
+    def test_recover_complete_transfer(self):
+        blob = b"GGUFverified"
+        q = dict(label="pipeline",size=len(blob),files=[["model.gguf",len(blob),hashlib.sha256(blob).hexdigest()]])
+        part = self.data/"download.part"
+        dest = self.data/"model.gguf"
+        for data in (blob,b"GGUFbroken!!",blob[:-1]):
+            with self.subTest(data=data):
+                dest.unlink(missing_ok=True)
+                part.write_bytes(data)
+                with patch.object(scout,"urlopen",return_value=BytesIO(blob)) as fetch:
+                    scout.download(self.data,q,[("org/model","a"*40)])
+                    self.assertEqual(fetch.call_count,int(data!=blob))
+                self.assertEqual(dest.read_bytes(),blob)
+                self.assertFalse(part.exists())
+
+    def test_deadline_during_blocked_read(self):
+        import time
+        class Blocked(BytesIO):
+            def read(self,n):
+                time.sleep(0.6)
+                return super().read(n)
+        blob = b"GGUFok"
+        q = dict(label="test",size=len(blob),files=[["model.gguf",len(blob),hashlib.sha256(blob).hexdigest()]])
+        with patch.object(scout,"download_deadline",return_value=.05), patch.object(scout,"urlopen",return_value=Blocked(blob)):
+            start=time.monotonic()
+            with self.assertRaisesRegex(ValueError,"Download timed out"):
+                scout.download(self.data,q,[("org/model","a"*40)])
+            self.assertLess(time.monotonic()-start,.5)
+        self.assertFalse((self.data/"download.part").exists())
+        self.assertFalse((self.data/"model.gguf").exists())
+
+    def test_stop_during_install(self):
+        import fcntl
+        uid="a"*16
+        catalog.save(scout.LIB,{uid:dict(engine="chat")})
+        with (self.data/"lock").open("w") as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX)
+            scout.status("Downloading")
+            with patch.object(scout,"container",return_value="f"*64),patch.object(scout.sp,"run") as run:
+                scout.action("stop",uid)
+                self.assertEqual(run.call_count,1)
+                self.assertEqual(run.call_args.args[0],["podman","stop","f"*64])
+            self.assertEqual(catalog.read(scout.STATUS)["message"],"Downloading")
+
+    def test_missing_shared_telemetry(self):
+        self.assertIsNone(hardware.free_gpu(dict(unified=True),4*scout.GIB,{}))
+        self.assertEqual(hardware.free_gpu(dict(unified=True),4*scout.GIB,{"GPUActive":0}),4*scout.GIB)
+
+    def test_legacy_cache_refresh(self):
+        path=self.data/"popular.json"
+        catalog.save(path,dict(schema=1,time=100,rows=[{"repo":"legacy/item"}]))
+        published=[]
+        with patch.object(catalog,"discover",return_value=[]),patch.object(catalog,"recipes",return_value=[]):
+            catalog.catalog(publish=lambda obj: published.append(hardware.present(obj,self.machine())))
+        self.assertFalse(any(x.get("rows") for x in published))
+
+    def test_empty_refresh_removes_stale_matches(self):
+        path=self.data/"popular.json"
+        catalog.save(path,dict(schema=2,time=100,rows=[{"repo":"org/removed"}]))
+        messages=[]
+        with patch.object(catalog,"discover",return_value=[]),patch.object(catalog,"recipes",return_value=[]):
+            catalog.catalog(force=True,publish=messages.append)
+        self.assertEqual([o["rows"] for o in messages if "rows" in o][-1],[])
+        self.assertFalse(catalog.read(path,{}).get("rows"))
+
+    def test_priority_for_vision_with_projector(self):
+        files=[dict(rfilename=n,size=10,lfs=dict(sha256="a"*64))
+               for n in ("Mini-Q4_K_M.gguf","mmproj-Mini-F16.gguf")]
+        with patch.object(catalog,"get",return_value=dict(sha="c"*40,pipeline_tag="text-generation",
+                siblings=files,tags=["license:mit"],private=False,gated=False)):
+            row=catalog.detail("org/mini")
+        self.assertEqual(row["group"],1)
+        self.assertEqual(row["quants"][0]["projector"],"mmproj-Mini-F16.gguf")
+
+    def test_unrelated_projector_is_not_a_match(self):
+        other=dict(rfilename="mmproj-Alpha-12B-f16.gguf",size=100,lfs=dict(sha256="b"*64))
+        self.assertIsNone(catalog.projector([other],"Alpha-1-Q4_K_M.gguf"))
+
+    def test_runtime_switch_reuses_bundle(self):
+        blobs = {"model.gguf":b"GGUFmodel","enc.gguf":b"GGUFenc","vae.safetensors":b"vae"}
+        art = dict(repo="org/img",revision="b"*40,files=list(blobs),model="model.gguf",text_encoder="enc.gguf",vae="vae.safetensors")
+        specs = [(n,dict(kind="image",runtime=n+"-rt",name="Img",artifacts=[art],variant=[dict(peak_ram_gib=1,peak_gpu_gib=1)]))
+                 for n in ("img-cuda","img-vulkan")]
+        info = dict(id="org/img",sha="b"*40,private=False,gated=False,tags=["license:mit"],
+                    siblings=[dict(rfilename=n,size=len(b),lfs=dict(sha256=hashlib.sha256(b).hexdigest())) for n,b in blobs.items()])
+        hw = self.machine(runtimes={"sdcpp":dict(stem="img-vulkan-rt")},disk=100*scout.GIB)
+        with patch.object(catalog,"revision_info",return_value=info),patch.object(scout,"revision_info",return_value=info),\
+                patch.object(engines,"recipes",return_value=specs):
+            row = catalog.bundle(specs[1])
+            catalog.save(self.data/"popular.json",dict(schema=2,time=1,rows=[row]))
+            uid = hashlib.sha256(json.dumps(["org/img","b"*40,row["quants"][0]["files"],"sdcpp"]).encode()).hexdigest()[:16]
+            (self.data/uid).mkdir()
+            for n,b in blobs.items():
+                (self.data/uid/n).write_bytes(b)
+            items = {uid:dict(recipe="img-cuda",roles={},port=1)}
+            with patch.object(scout,"urlopen",side_effect=AssertionError("download")):
+                self.assertEqual(scout.install("popular","org/img","b"*40,0,hw,items,"img-vulkan"),uid)
+        self.assertEqual(catalog.read(scout.MEDIA)[uid]["recipe"],"img-vulkan")
+        self.assertEqual(items[uid]["roles"]["model"],"model.gguf")
+
+    def test_missing_runtime_profile(self):
+        with patch.object(engines,"output",return_value='{"gpus":null}'):
+            self.assertEqual(hardware.profile()["runtimes"],{})
 
 if __name__ == "__main__":
     unittest.main()

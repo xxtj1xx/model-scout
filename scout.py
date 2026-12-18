@@ -3,6 +3,7 @@ import fcntl
 import os
 import re
 import secrets
+import signal
 import shutil
 import socket
 import subprocess as sp
@@ -27,8 +28,9 @@ STATUS = CACHE / "status.json"
 PREFIX = "io.github.xxtj1xx.model-scout-"
 output = engines.output
 
-def status(message, busy=True):
-    save(STATUS, dict(message=message, busy=busy, pid=os.getpid()))
+def status(message, busy=True, *, stopping=False):
+    path = CACHE/"stop.json" if stopping else STATUS
+    save(path, dict(message=message, busy=busy, pid=os.getpid(), at=time.time_ns()))
 
 
 def active(uid):
@@ -41,29 +43,48 @@ def installed():
 
 def container(uid):
     cid = read(active(uid), "")
-    if not cid:
-        cid = output("podman","ps","--no-trunc","--filter","label=io.github.xxtj1xx.model-scout="+PREFIX+uid,"--format","{{.ID}}")
-    if re.fullmatch("[a-f0-9]{64}",cid) and output("podman","inspect","--format","{{.State.Running}}",cid)=="true":
+    label = "io.github.xxtj1xx.model-scout"
+    if (isinstance(cid,str) and re.fullmatch("[a-f0-9]{64}",cid) and
+            output("podman","inspect","--format",'{{.State.Running}} {{index .Config.Labels "'+label+'"}}',cid)=="true "+PREFIX+uid):
+        return cid
+    cid = output("podman","ps","--no-trunc","--filter","label="+label+"="+PREFIX+uid,"--format","{{.ID}}")
+    if re.fullmatch("[a-f0-9]{64}",cid):
         return cid
 
 
 def library():
     state = read(STATUS, {})
-    if state.get("busy") and not Path(f"/proc/{state['pid']}").exists():
-        state = dict(message="Interrupted · click Install again to restart safely", busy=False)
+    stop = read(CACHE/"stop.json", {})
+    for job,lock in ((state,"lock"),(stop,"stop.lock")):
+        if job.get("busy"):
+            try:
+                with (CACHE/lock).open("r") as stream:
+                    fcntl.flock(stream,fcntl.LOCK_SH|fcntl.LOCK_NB)
+            except BlockingIOError:
+                continue
+            except FileNotFoundError:
+                pass
+            job.update(message="Interrupted · retry the action",busy=False)
+    if stop.get("busy") or (not state.get("busy") and stop.get("at",0)>state.get("at",0)):
+        state = stop
     items = installed()
     for uid, item in items.items():
         item["running"] = bool(container(uid))
-    return dict(items=items, **state)
+    return dict(items=items, stopping=bool(stop.get("busy")), **state)
 
 
-def check_sources(row, q):
+def check_sources(row, q, spec=None):
     files = q["files"]
     sources = q.get("sources", [[row["repo"],row["sha"]]] * len(files))
     names = {Path(f[0]).name for f in files}
     if (not files or len(sources)!=len(files) or len(names)!=len(files)
             or q["size"] != sum(f[1] for f in files)):
         raise ValueError("Incomplete or conflicting files")
+    if spec:
+        current = catalog.bundle((row["recipe"],spec))["quants"][0]
+        if any(current[k]!=q.get(k) for k in ("sources","files","roles")):
+            raise ValueError("Pipeline changed · refresh the catalog")
+        return sources
     checked = {}
     for record, (repo, sha) in zip(files,sources):
         if (repo,sha) not in checked:
@@ -79,9 +100,24 @@ def verify(path, size, digest):
             and engines.digest(path)==digest)
 
 
+def download_deadline(size):
+    return min(4*3600, max(900, size // (2**19)))
+
+
+def download_timeout(*_):
+    raise ValueError("Download timed out · retry Install")
+
+
 def download(folder, q, sources):
     folder.mkdir(mode=0o700,exist_ok=True)
     tmp = folder/"download.part"
+    # A worker can exit between the final write and the atomic rename.
+    for name,size,digest in q["files"]:
+        if verify(tmp,size,digest):
+            with tmp.open("rb") as stream:
+                if not name.lower().endswith(".gguf") or stream.read(4)==b"GGUF":
+                    tmp.replace(folder/Path(name).name)
+            break
     tmp.unlink(missing_ok=True)
     remaining = q["size"]
     complete = set()
@@ -102,9 +138,17 @@ def download(folder, q, sources):
         url = HF+repo+"/resolve/"+sha+"/"+quote(name)
         checksum = hashlib.sha256()
         received = last = 0
+        deadline = download_deadline(size)
+        start = time.monotonic()
+        # The CLI runs downloads in its main thread. Interrupt even a read
+        # that never fills its buffer because bytes keep arriving slowly.
+        previous = signal.signal(signal.SIGALRM,download_timeout)
         try:
+            signal.setitimer(signal.ITIMER_REAL,deadline)
             with urlopen(Request(url,headers={"User-Agent":"ModelScout/2.0"}),timeout=60) as src, tmp.open("xb") as out:
                 while chunk := src.read(2**20):
+                    if time.monotonic()-start>deadline:
+                        download_timeout()
                     received += len(chunk)
                     if received>size or (received==len(chunk) and name.lower().endswith(".gguf") and chunk[:4]!=b"GGUF"):
                         raise ValueError("Invalid model data")
@@ -120,6 +164,8 @@ def download(folder, q, sources):
             tmp.replace(dest)
             done += size
         finally:
+            signal.setitimer(signal.ITIMER_REAL,0)
+            signal.signal(signal.SIGALRM,previous)
             tmp.unlink(missing_ok=True)
 
 
@@ -146,9 +192,11 @@ def install(key, repo, revision, number, hw, items, recipe=""):
             raise ValueError("No matching pipeline")
     if cost["rank"]==2:
         raise ValueError("Model exceeds the memory budget")
+    if (not hw["unified"] or cost["device"]) and hw["gpuFree"] is None:
+        raise ValueError("Free GPU memory is unknown")
     uid = hashlib.sha256(json.dumps([repo,revision,q["files"],kind]).encode()).hexdigest()[:16]
     status("Checking licenses, file sizes and hashes…")
-    sources = check_sources(row,q)
+    sources = check_sources(row,q,specs.get(recipe))
     folder = DATA/uid
     if not folder.exists():
         staging = CACHE/uid
@@ -156,7 +204,12 @@ def install(key, repo, revision, number, hw, items, recipe=""):
         staging.rename(folder)
     else:
         download(folder,q,sources)
-    if uid not in items:
+    if uid in items and recipe:
+        # Several backends share identical pinned files. Reinstalling on a
+        # different GPU should reuse those bytes with today's matching recipe.
+        items[uid].update(recipe=recipe,roles=q["roles"])
+        save(MEDIA,{**read(MEDIA,{}),uid:items[uid]})
+    elif uid not in items:
         with socket.socket() as sock:
             sock.bind(("127.0.0.1",0))
             port = sock.getsockname()[1]
@@ -223,32 +276,34 @@ def start(uid, items, hw):
 
 def action(op,*args):
     CACHE.mkdir(parents=True,exist_ok=True)
-    with (CACHE/"lock").open("w") as lock:
+    stopping = op=="stop"
+    with (CACHE/("stop.lock" if stopping else "lock")).open("w") as lock:
         try:
             fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             return
         try:
-            status("Checking local runtime…")
+            status("Stopping server…" if stopping else "Checking local runtime…",stopping=stopping)
             items = installed()
-            if op=="stop":
+            if stopping:
                 uid = args[0]
                 if uid not in items:
                     raise ValueError("Unknown installation")
                 cid = container(uid)
                 if cid:
-                    sp.run(["podman","stop",cid],check=True,timeout=30)
+                    sp.run(["podman","stop",cid],check=True,timeout=30,stdout=sp.DEVNULL)
+                    active(uid).unlink(missing_ok=True)
                 message = "Stopped"
             else:
                 hw = profile()
                 uid = install(*args[:4],hw,items,*args[4:]) if op=="install" else args[0]
                 message = start(uid,items,profile() if op=="install" else hw)
-            status(message,False)
+            status(message,False,stopping=stopping)
         except (URLError,TimeoutError,ConnectionError,http.client.HTTPException):
-            status("HF unreachable or download interrupted · retry Install to restart",False)
+            status("Stop failed · retry" if stopping else "HF unreachable or download interrupted · retry Install to restart",False,stopping=stopping)
         except Exception as exc:
             message = str(exc) if isinstance(exc,(ValueError,OSError)) else type(exc).__name__
-            status("Failed · "+message[:120],False)
+            status("Failed · "+message[:120],False,stopping=stopping)
 
 
 if __name__=="__main__":

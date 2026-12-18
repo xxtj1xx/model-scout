@@ -118,8 +118,10 @@ def detail(repo):
     tags = [t for t in info.get("tags", [])[:400] if isinstance(t, str) and len(t) <= 250]
     task = info.get("pipeline_tag") or next((t for t in tags if t in TASK), "")
     files = info.get("siblings", [])
-    if not task and any("mmproj" in f["rfilename"].lower() for f in files):
-        task = "image-text-to-text"
+    if not task or TASK.get(task)==0:
+        # Many multimodal GGUF repositories carry only the conversational tag.
+        if any(re.search(r"(mmproj|projector).*\.gguf$",f["rfilename"],re.I) for f in files[:2500]):
+            task = "image-text-to-text"
     gguf = info.get("gguf") or {}
     if not task and gguf.get("chat_template"):
         task = "text-generation"
@@ -172,7 +174,8 @@ def projector(files, name):
         s = re.sub(r"-(\d{5})-of-(\d{5})$", "", s)
         s = re.sub(r"(?:^|[._-])(?:mmproj|projector)(?=$|[._-])", "-", s)
         s = re.sub(r"(?:^|[._-])(?:ud-)?(?:bf16|fp?16|fp?32|[it]?q\d[\w_]*)(?=$|[.-])", "", s)
-        return re.sub("[^a-z0-9]", "", s)
+        return re.sub("[^a-z0-9]+", "-", s).strip("-")
+    model = stem(name)
     candidates = []
     for f in files[:2500]:
         path = f["rfilename"]
@@ -182,13 +185,14 @@ def projector(files, name):
         if not rec:
             continue
         same = Path(path).parent == Path(name).parent
-        match = stem(path) == stem(name)
+        project = stem(path)
+        match = project == model
         if not same and not match and str(Path(path).parent).lower() not in (".","mmproj","projector"):
             continue
-        if not match and stem(path) and stem(path) not in stem(name) and stem(name) not in stem(path):
+        if not match and project and not model.startswith(project+"-"):
             continue
-        score = (int(match), int(same), int(bool(stem(path))))
-        candidates.append((score, stem(path), rec))
+        score = (int(match), int(same), int(bool(project)))
+        candidates.append((score, project, rec))
     if not candidates:
         return None
     best = max(x[0] for x in candidates)
@@ -243,6 +247,8 @@ def bundle(pair):
                     roles[role] = Path(name).name
     if group == 2 and set(roles) != {"model", "text_encoder", "vae"}:
         raise ValueError("Missing image components")
+    if group == 3 and len(files)<4:
+        raise ValueError("Missing music components")
     size = sum(f[1] for f in files)
     q = dict(label="Pipeline", size=size, files=files, sources=sources, roles=roles)
     row = metadata(primary, sources[0][0], group, "text-to-image" if group==2 else "text-to-audio",
@@ -277,8 +283,11 @@ def catalog(query="", force=False, publish=None):
     key = hashlib.sha256(query.encode()).hexdigest()[:16] if query else "popular"
     path = CACHE / (key + ".json")
     old = read(path)
+    if (not isinstance(old,dict) or old.get("schema")!=2 or not isinstance(old.get("time"),int)
+            or not isinstance(old.get("rows"),list)):
+        old = None
     if old:
-        stale = old.get("schema")!=2 or not 0 <= time.time() - old["time"] < 86400
+        stale = not 0 <= time.time() - old["time"] < 86400
         send(dict(old, stale=stale or bool(old.get("retained")), key=key))
         if not stale and not force:
             return
@@ -308,6 +317,9 @@ def catalog(query="", force=False, publish=None):
             if i % 8 == 0:
                 send(dict(progress=f"Reading GGUF metadata · {i}/{len(work)}"))
     if not rows:
+        if not failed and old:
+            path.unlink(missing_ok=True)
+            send(dict(rows=[],key=key))
         send(dict(progress=("HF unreachable · showing cached data" if old else "HF unreachable · check network and retry") if failed else "No matching GGUF repositories"))
         return
     retained = False

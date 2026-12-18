@@ -20,8 +20,8 @@ def reason(row,q,hw,kind):
         return "No SHA-256"
     if q["rank"] not in (0,1):
         return "Over budget"
-    if not hw["unified"] and hw["gpuFree"] is None:
-        return "VRAM free unknown"
+    if (not hw["unified"] or q["device"]) and hw["gpuFree"] is None:
+        return "GPU memory unknown"
     if q["size"]+GIB>hw["disk"]:
         return "Not enough disk"
     return ""
@@ -68,8 +68,8 @@ def recommendation(rows,group,hw,kind):
                      "Q4_K_M" in label.upper(),-q["size"])
             choices.append((score,row,i,label,room))
     if not choices:
-        if "VRAM free unknown" in reasons:
-            message = "Free VRAM is unknown. No verified fit."
+        if "GPU memory unknown" in reasons:
+            message = "Free GPU memory is unknown. No verified fit."
         elif "Not enough disk" in reasons:
             message = "Insufficient free disk for a fitting recommendation."
         elif "low-bit" in reasons:
