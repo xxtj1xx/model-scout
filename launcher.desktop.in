@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Model Scout
+Comment=Find Hugging Face models for this computer
+Icon=@PLUGIN_DIR@/model-scout.svg
+Exec=/usr/share/omarchy/bin/omarchy-shell shell summon io.github.xxtj1xx.model-scout
+Terminal=false
+Categories=Development;
+Keywords=AI;GGUF;Hugging Face;Vulkan;

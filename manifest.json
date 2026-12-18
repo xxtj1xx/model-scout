@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.xxtj1xx.model-scout",
+  "name": "Model Scout",
+  "version": "2.0.0",
+  "author": "xxtj1xx",
+  "license": "MIT",
+  "description": "Browse GGUF models, assess memory and run verified local pipelines.",
+  "kinds": ["bar-widget", "panel"],
+  "activation": "on-demand",
+  "entryPoints": {"barWidget": "ScoutButton.qml", "panel": "ui/ScoutPanel.qml"},
+  "barWidget": {
+    "displayName": "Model Scout",
+    "description": "Find and run local models",
+    "category": "AI",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
