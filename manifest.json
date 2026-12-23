@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.xxtj1xx.model-scout",
   "name": "Model Scout",
-  "version": "2.0.1",
+  "version": "2.1.0",
   "author": "xxtj1xx",
   "license": "MIT",
   "description": "Browse GGUF models, assess memory and run verified local pipelines.",

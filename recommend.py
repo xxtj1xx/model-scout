@@ -22,7 +22,7 @@ def reason(row,q,hw,kind):
         return "Over budget"
     if (not hw["unified"] or q["device"]) and hw["gpuFree"] is None:
         return "GPU memory unknown"
-    if q["size"]+GIB>hw["disk"]:
+    if q.get("remaining",q["size"])+GIB>hw["disk"]:
         return "Not enough disk"
     return ""
 
@@ -89,5 +89,5 @@ def recommendation(rows,group,hw,kind):
         why = "Fits now with limited headroom"
     why += f" · {row['downloads']:,} downloads · {row['likes']:,} likes"
     return dict(repo=row["repo"],name=row.get("title",row["repo"]),sha=row["sha"],recipe=row["recipe"],
-                index=i,label=label,size=q["size"],rank=q["rank"],why=why)
+                index=i,label=label,size=q["size"],rank=q["rank"],why=why,files=q["files"],remaining=q.get("remaining",q["size"]))
 

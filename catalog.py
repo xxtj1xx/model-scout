@@ -277,6 +277,52 @@ def emit(obj):
     print(json.dumps(obj, separators=(",", ":")), flush=True)
 
 
+def install_id(repo,revision,files,kind):
+    return hashlib.sha256(json.dumps([repo,revision,files,kind]).encode()).hexdigest()[:16]
+
+
+def local_files(items,root):
+    index = {}
+    for uid,item in items.items():
+        if not re.fullmatch("[a-f0-9]{16}",uid):
+            continue
+        for name,size,digest in item.get("files",[]):
+            path = root/uid/Path(name).name
+            try:
+                if digest and not path.is_symlink() and path.is_file() and path.stat().st_size==size:
+                    index[size,digest] = path
+            except OSError:
+                continue
+    return index
+
+
+def download_bytes(row,q,kind,available=None):
+    # Estimate by size while browsing. The worker hashes files before reuse
+    # and rechecks actual free space before opening any download.
+    uid = install_id(row["repo"],row["sha"],q["files"],kind)
+    folder = DATA/uid
+    if not folder.exists():
+        folder = CACHE/uid
+    if not folder.is_dir() and not available:
+        return q["size"]
+    remaining = q["size"]
+    partial = folder/"download.part"
+    for name,size,digest in q["files"]:
+        if available and (size,digest) in available:
+            remaining -= size
+            continue
+        for path in (folder/Path(name).name,partial):
+            try:
+                if path and not path.is_symlink() and path.is_file() and path.stat().st_size == size:
+                    remaining -= size
+                    if path == partial:
+                        partial = None
+                    break
+            except OSError:
+                continue
+    return max(0,remaining)
+
+
 def catalog(query="", force=False, publish=None):
     send = publish or emit
     query = query.strip()[:100]

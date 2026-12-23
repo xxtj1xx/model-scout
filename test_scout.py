@@ -12,6 +12,7 @@ import catalog
 import scout
 import engines
 import hardware
+import local_models
 from types import SimpleNamespace
 
 
@@ -351,6 +352,20 @@ class ScoutTests(unittest.TestCase):
         hw=self.machine(runtimes={"vision":True},disk=100*scout.GIB)
         self.assertIn("empty",self.pick(rows,hw))
 
+    def test_pick_carries_files_and_panel_shows_installed_state(self):
+        rows=self.recommendation_fixture(0)
+        hw=self.machine(runtimes={"chat":True},disk=100*scout.GIB,free=16*scout.GIB)
+        pick=self.pick(rows,hw)
+        # The panel matches a pick against Library entries by
+        # repo + revision + exact file set, so the pick must carry files.
+        self.assertEqual(pick["files"],rows[0]["quants"][0]["files"])
+        ui = (catalog.ROOT/"ui/ScoutPanel.qml").read_text()
+        self.assertIn("function installedItem(repo,sha,files)",ui)
+        self.assertIn("root.installedItem(pick.repo,pick.sha,pick.files)",ui)
+        self.assertIn("root.installedItem(info.repo,info.sha,q.files)",ui)
+        self.assertIn('"Installed ✓"',ui)
+        self.assertIn('"Running ✓"',ui)
+
     def test_recover_complete_transfer(self):
         blob = b"GGUFverified"
         q = dict(label="pipeline",size=len(blob),files=[["model.gguf",len(blob),hashlib.sha256(blob).hexdigest()]])
@@ -381,6 +396,55 @@ class ScoutTests(unittest.TestCase):
             self.assertLess(time.monotonic()-start,.5)
         self.assertFalse((self.data/"download.part").exists())
         self.assertFalse((self.data/"model.gguf").exists())
+
+    def test_failed_lookup_never_reports_stopped_or_launches(self):
+        uid = "a"*16
+        items = {uid:dict(engine="chat")}
+        catalog.save(scout.LIB,items)
+        for error in (FileNotFoundError(),subprocess.TimeoutExpired("podman",12),
+                      subprocess.CalledProcessError(1,"podman")):
+            with patch.object(scout.sp,"check_output",side_effect=error):
+                self.assertIsNone(scout.library()["items"][uid]["running"])
+                with self.assertRaisesRegex(ValueError,"Podman"):
+                    scout.start(uid,items,{})
+                scout.action("stop",uid)
+                self.assertIn("Failed",scout.library()["message"])
+
+    def test_container_lookup(self):
+        with patch.object(scout.sp,"check_output") as query:
+            query.return_value = ""
+            self.assertIsNone(scout.container("test"))
+            query.return_value = "a"*64+"\n"
+            self.assertEqual(scout.container("test"),"a"*64)
+            query.return_value += "b"*64
+            with self.assertRaisesRegex(ValueError,"Podman"):
+                scout.container("test")
+
+    def test_disk_retry_in_catalog_and_pick(self):
+        row = self.recommendation_fixture(0)[0]
+        q = row["quants"][0]
+        q.update(size=30,files=[["a.gguf",20,"a"*64],["b.gguf",10,"b"*64]])
+        hw = self.machine(runtimes={"chat":True},disk=scout.GIB+10,free=16*scout.GIB)
+        uid = catalog.install_id(row["repo"],row["sha"],q["files"],"chat")
+        with patch.object(catalog,"DATA",self.data/"installed"):
+            hardware.present(dict(rows=[row]),hw)
+            self.assertEqual(q["blocked"],"Not enough disk")
+            folder = catalog.CACHE/uid
+            folder.mkdir()
+            part = folder/"download.part"
+            part.write_bytes(b"x"*19)
+            self.assertEqual(catalog.download_bytes(row,q,"chat"),30)
+            part.write_bytes(b"x"*20)
+            self.assertEqual(catalog.download_bytes(row,q,"chat"),10)
+            part.rename(folder/"a.gguf")
+            result = hardware.present(dict(rows=[row]),hw)
+            self.assertEqual(q["remaining"],10)
+            self.assertEqual(q["blocked"],"")
+            self.assertEqual(result["picks"][0]["repo"],row["repo"])
+            with patch.object(scout.shutil,"disk_usage",return_value=SimpleNamespace(free=hw["disk"])):
+                with self.assertRaisesRegex(ValueError,"disk"):
+                    scout.download(folder,q,[])
+            self.assertFalse((folder/"a.gguf").exists())
 
     def test_stop_during_install(self):
         import fcntl
@@ -450,6 +514,63 @@ class ScoutTests(unittest.TestCase):
                 self.assertEqual(scout.install("popular","org/img","b"*40,0,hw,items,"img-vulkan"),uid)
         self.assertEqual(catalog.read(scout.MEDIA)[uid]["recipe"],"img-vulkan")
         self.assertEqual(items[uid]["roles"]["model"],"model.gguf")
+
+    def test_reuse_downloaded_weights_and_only_fetch_projector(self):
+        uid = "d"*16
+        original = self.data/uid
+        original.mkdir()
+        blob = b"GGUFweights"
+        proj = b"GGUFprojector"
+        record = ["original.gguf",len(blob),hashlib.sha256(blob).hexdigest()]
+        (original/record[0]).write_bytes(blob)
+        items = {uid:dict(files=[record],revision="old",recipe="")}
+        files = [["renamed.gguf",*record[1:]]]
+        self.assertEqual(scout.matching_install(items,files,""),uid)
+        files.append(["mmproj.gguf",len(proj),hashlib.sha256(proj).hexdigest()])
+        self.assertIsNone(scout.matching_install(items,files,""))
+        q = dict(files=files,size=len(blob)+len(proj),label="Q4")
+        row = dict(repo="a/b",sha="f"*40)
+        index = catalog.local_files(items,self.data)
+        self.assertEqual(catalog.download_bytes(row,q,"vision",index),len(proj))
+        folder = self.data/"new"
+        scout.reuse_files(folder,files,items)
+        with patch.object(scout,"urlopen",return_value=BytesIO(proj)) as get:
+            scout.download(folder,q,[("a/b","f"*40)]*2)
+            get.assert_called_once()
+            self.assertTrue(get.call_args.args[0].full_url.endswith("mmproj.gguf"))
+        self.assertTrue((folder/"renamed.gguf").samefile(original/record[0]))
+        (original/record[0]).unlink()
+        self.assertIsNone(scout.matching_install(items,[record],""))
+
+    def test_npu_existing_and_memory_rank(self):
+        folder = self.data/"Qwen3-4B"
+        folder.mkdir()
+        (folder/"model.bin").write_bytes(b"abc")
+        models = {key:dict(files=[["model.bin",3,"a"*64]],repo="OpenVINO/Qwen3-"+key+"B",sha="f"*40)
+                  for key in ("0.6","1.7","4")}
+        with patch.multiple(local_models,MODELS=models,NPU=self.data,DATA=self.data),patch.object(local_models,"probe",return_value=dict(ready=True)):
+            result = local_models.inventory(12*scout.GIB)
+            self.assertTrue(result["models"][0]["local"])
+            self.assertEqual(result["models"][0]["key"],"4")
+            self.assertEqual(local_models.inventory(8*scout.GIB)["models"][0]["key"],"1.7")
+            self.assertEqual(local_models.inventory(6*scout.GIB)["models"][0]["key"],"0.6")
+            self.assertIn("Already",local_models.install("4",None))
+            with self.assertRaisesRegex(ValueError,"RAM"):
+                local_models.run("4","hello",2*scout.GIB)
+            with self.assertRaisesRegex(ValueError,"damaged"):
+                local_models.run("4","hello",12*scout.GIB)
+
+    def test_npu_pins_and_unavailable_runtime(self):
+        self.assertEqual(set(local_models.MODELS),set(local_models.RAM))
+        for model in local_models.MODELS.values():
+            self.assertRegex(model["sha"],"^[a-f0-9]{40}$")
+            self.assertIn("openvino_model.bin",[f[0] for f in model["files"]])
+            for name,size,digest in model["files"]:
+                self.assertEqual(Path(name).name,name)
+                self.assertGreater(size,0)
+                self.assertRegex(digest,"^[a-f0-9]{64}$")
+        with patch.object(local_models.sp,"check_output",side_effect=FileNotFoundError()):
+            self.assertFalse(local_models.probe()["ready"])
 
     def test_missing_runtime_profile(self):
         with patch.object(engines,"output",return_value='{"gpus":null}'):

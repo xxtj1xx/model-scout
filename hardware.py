@@ -7,7 +7,8 @@ import sys
 
 import engines
 from recommend import reason, recommendation
-from catalog import DATA, GIB, RECIPES, recipes
+import catalog
+from catalog import DATA, GIB, RECIPES, recipes, download_bytes
 
 # Use the distribution's read-only device helpers for its aliases, CUDA
 # capabilities and xe memory ioctl. Never run a recipe or edit its state.
@@ -50,7 +51,7 @@ def free_gpu(gpu,capacity,mem):
 
 def profile():
     mem = meminfo()
-    total,free = mem.get("MemTotal",0),mem.get("MemAvailable",0)
+    total,free = mem.get("MemTotal",0),mem.get("MemAvailable",0)+mem.get("GPUReclaim",0)
     hw = dict(total=total,free=min(free,total),gpu="CPU only",vendor="",gpuRam=0,gpuFree=None,
               unified=True,runtimes={},disk=shutil.disk_usage(DATA.parent).free)
     try:
@@ -138,6 +139,8 @@ def present(data,hw):
     # Keep only the matching build of a bundle. On browse-only machines
     # show one reference bundle per title for the component breakdown.
     titles = set()
+    local = catalog.local_files({**catalog.read(DATA/"library.json",{}),
+                                 **catalog.read(DATA/"media.json",{})},DATA)
     for row in data["rows"]:
         if row.get("recipe"):
             spec = specs.get(row["recipe"])
@@ -151,6 +154,7 @@ def present(data,hw):
             titles.add(row["title"])
         for q in row["quants"]:
             q.update(plan(hw,row,q,specs))
+            q["remaining"] = download_bytes(row,q,KINDS[row["group"]],local)
             q["blocked"] = reason(row,q,hw,KINDS[row["group"]])
         rows.append(row)
     return dict(data,rows=rows,picks=[recommendation(rows,i,hw,kind) for i,kind in enumerate(KINDS)])

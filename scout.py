@@ -15,10 +15,10 @@ from urllib.request import urlopen, Request
 from urllib.parse import quote
 import hashlib
 import http.client
-import json
 
 from catalog import CACHE, DATA, GIB, HF, emit, file_record, read, revision_info, save
 import engines
+import local_models
 import catalog
 from hardware import KINDS, plan, present, profile, summary
 
@@ -26,7 +26,6 @@ LIB = DATA / "library.json"
 MEDIA = DATA / "media.json"
 STATUS = CACHE / "status.json"
 PREFIX = "io.github.xxtj1xx.model-scout-"
-output = engines.output
 
 def status(message, busy=True, *, stopping=False):
     path = CACHE/"stop.json" if stopping else STATUS
@@ -42,14 +41,35 @@ def installed():
 
 
 def container(uid):
-    cid = read(active(uid), "")
     label = "io.github.xxtj1xx.model-scout"
-    if (isinstance(cid,str) and re.fullmatch("[a-f0-9]{64}",cid) and
-            output("podman","inspect","--format",'{{.State.Running}} {{index .Config.Labels "'+label+'"}}',cid)=="true "+PREFIX+uid):
-        return cid
-    cid = output("podman","ps","--no-trunc","--filter","label="+label+"="+PREFIX+uid,"--format","{{.ID}}")
-    if re.fullmatch("[a-f0-9]{64}",cid):
-        return cid
+    try:
+        cid = sp.check_output(
+            ["podman","ps","--no-trunc","--filter","label="+label+"="+PREFIX+uid,
+             "--format","{{.ID}}"], stderr=sp.DEVNULL, text=True, timeout=12
+        ).strip()
+    except (OSError, sp.SubprocessError) as exc:
+        raise ValueError("Cannot check Podman · retry from Library") from exc
+    if not cid:
+        return None
+    if not re.fullmatch("[0-9a-f]{64}",cid):
+        raise ValueError("Unexpected Podman result · check running containers")
+    return cid
+
+
+def files_present(uid,item):
+    files = [[Path(n).name,size,d] for n,size,d in item.get("files",[])]
+    return local_models.complete(DATA/uid,files)
+
+
+def matching_install(items,files,recipe):
+    # A publisher can rename a file or push a new revision without changing weights.
+    def identity(records):
+        return sorted((size,digest) for _,size,digest in records)
+    if files and all(f[2] for f in files):
+        for uid,item in items.items():
+            if (item.get("recipe","")==recipe and identity(item.get("files",[]))==identity(files)
+                    and files_present(uid,item)):
+                return uid
 
 
 def library():
@@ -69,7 +89,11 @@ def library():
         state = stop
     items = installed()
     for uid, item in items.items():
-        item["running"] = bool(container(uid))
+        item["complete"] = files_present(uid,item)
+        try:
+            item["running"] = bool(container(uid))
+        except ValueError:
+            item["running"] = None
     return dict(items=items, stopping=bool(stop.get("busy")), **state)
 
 
@@ -169,6 +193,22 @@ def download(folder, q, sources):
             tmp.unlink(missing_ok=True)
 
 
+def reuse_files(folder,files,items):
+    available = catalog.local_files(items,DATA)
+    for name,size,digest in files:
+        source = available.get((size,digest))
+        target = folder/Path(name).name
+        if source and not target.exists():
+            folder.mkdir(mode=0o700,exist_ok=True)
+            try:
+                os.link(source,target,follow_symlinks=False)
+            except FileExistsError:
+                pass
+            except OSError as exc:
+                raise ValueError("Cannot reuse local weights · check library storage") from exc
+    # download() hashes every linked file before counting it as complete.
+
+
 def install(key, repo, revision, number, hw, items, recipe=""):
     if not re.fullmatch("popular|[0-9a-f]{16}",key):
         raise ValueError("Unknown catalog")
@@ -194,10 +234,14 @@ def install(key, repo, revision, number, hw, items, recipe=""):
         raise ValueError("Model exceeds the memory budget")
     if (not hw["unified"] or cost["device"]) and hw["gpuFree"] is None:
         raise ValueError("Free GPU memory is unknown")
-    uid = hashlib.sha256(json.dumps([repo,revision,q["files"],kind]).encode()).hexdigest()[:16]
+    existing = matching_install(items,q["files"],recipe)
+    if existing:
+        return existing
+    uid = catalog.install_id(repo,revision,q["files"],kind)
     status("Checking licenses, file sizes and hashes…")
     sources = check_sources(row,q,specs.get(recipe))
     folder = DATA/uid
+    reuse_files(folder if folder.exists() else CACHE/uid,q["files"],items)
     if not folder.exists():
         staging = CACHE/uid
         download(staging,q,sources)
@@ -294,6 +338,8 @@ def action(op,*args):
                     sp.run(["podman","stop",cid],check=True,timeout=30,stdout=sp.DEVNULL)
                     active(uid).unlink(missing_ok=True)
                 message = "Stopped"
+            elif op=="npu-install":
+                message = local_models.install(args[0],download)
             else:
                 hw = profile()
                 uid = install(*args[:4],hw,items,*args[4:]) if op=="install" else args[0]
@@ -311,13 +357,20 @@ if __name__=="__main__":
     op,*args = sys.argv[1:]
     if op in ("scan","browse"):
         hw = profile()
+        hw["local"] = local_models.inventory(hw["free"])
         if op=="scan":
             emit(summary(hw))
         else:
             emit(dict(hardware=summary(hw)))
             catalog.catalog(*args,publish=lambda obj: emit(present(obj,hw)))
+    elif op=="infer":
+        try:
+            from hardware import meminfo
+            emit(dict(text=local_models.run(args[0],sys.stdin.read(),meminfo().get("MemAvailable",0))))
+        except (ValueError,OSError) as exc:
+            emit(dict(text=str(exc)))
     elif op=="library":
         emit(library())
-    elif op in ("install","start","stop"):
+    elif op in ("install","start","stop","npu-install"):
         action(op,*args)
 

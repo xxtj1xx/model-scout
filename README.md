@@ -6,6 +6,36 @@ pipelines with the memory and server software available on the current machine.
 
 ![Model Scout image pipelines](preview.png)
 
+## NPU and speech in 2.1.0
+
+Select **NPU** to see Intel OpenVINO Qwen3 INT4 options. The panel checks
+OpenVINO device enumeration and GenAI availability. It ranks models that
+fit first, then prefers downloads already on disk and larger models. The
+5, 7 and 10 GiB thresholds for 0.6B, 1.7B and 4B are estimates for shared
+system memory. The first prompt can take several minutes to compile.
+**Ask NPU** runs a single local prompt with up to 512 new tokens. The
+adapter explicitly selects NPU. GPU server settings remain unchanged.
+
+The adapter checks the existing `~/Work/pi-model-stack/npu/.venv` first
+and otherwise uses system Python. OpenVINO GenAI and an accessible NPU
+driver are required. Pinned configurations and weights are verified before
+inference. Scout looks in the stack NPU directory, `data/npu`, and matching
+Hugging Face snapshots. It caches compiled models in
+`~/.cache/model-scout/openvino`. New weights download only on Install.
+
+**Speech** uses existing Kokoro and whisper.cpp installations under
+`~/Work/pi-model-stack`. Save WAV writes to ~/Music. Transcribe takes a
+local audio path. Both actions run locally on CPU without opening a server.
+If neither tool is available, Speech returns to catalog browsing.
+
+**Library** shows downloaded local models as well as GPU servers. GGUF
+entries match by size and SHA-256 across revisions and renamed files.
+A downloaded variant is selected first. When a bundle adds a projector,
+**Add** shows the estimated missing bytes. Verified weights are shared
+through hard links on the same filesystem. Different quantizations remain
+separate. Browsing checks sizes and recorded hashes. Starting a model
+verifies the actual contents.
+
 ## Install
 
 Place the repository contents directly under
@@ -46,9 +76,12 @@ original installation is separate from this repository.
   requires public, ungated MIT or Apache metadata, checks space including
   1 GiB of spare disk, and hashes each file against the Hub SHA-256. A failed
   transfer leaves no new library entry. Repeat Install to reuse verified parts
-  and restart the incomplete file. Availability can change after a scan.
+  and restart the incomplete file. Disk estimates credit complete-size files.
+  Install verifies their hashes and rechecks free space before downloading. Availability can change after a scan.
 - Installation tries to start the server if there is room. **Library** shows
-  the local port and Start/Stop controls. Shell hot reload can dismiss the
+  the local port and Start/Stop controls. Select **Installed** or **Running**
+  in the catalog to open it. If Podman status is unknown, use **Retry**
+  to check again before starting or stopping a server. Shell hot reload can dismiss the
   panel when the installation is committed. The worker runs independently.
   Reopen the panel to see its result. Closing the panel leaves servers running.
 - Servers publish only on 127.0.0.1. Send the contents of `data/key` as a
@@ -79,7 +112,7 @@ until you clear it or run the new Hub search.
 | Vision / Multimodal | llama-server with a compatible same-revision projector passed via `--mmproj`. Use a multimodal API client for images. The original pi extension advertises text input only. Missing or ambiguous projectors block installation. |
 | Image | sd-server and an Omarchy image recipe such as FLUX.2 Klein or Z-Image Turbo. Includes diffusion weights, text encoder and VAE. Use `/v1/images/generations`. |
 | Music / Audio | ace-server with the complete ACE-Step recipe including LM, DiT, embedding model and VAE. Inspect `/props`, then use the server's `/lm` and `/synth` protocol. |
-| Speech | Browse only. No supported authenticated ASR or TTS runtime contract is included. A dictation client alone cannot serve these repositories. |
+| Speech | Local Kokoro synthesis and Whisper transcription when installed. Other speech repositories are browse-only. |
 
 Media entries use `data/media.json`, separate from pi chat models. Other media
 GGUFs remain visible with weight-only estimates. A standalone component is
