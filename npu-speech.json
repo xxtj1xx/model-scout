@@ -1,0 +1,107 @@
+{
+  "whisper-tiny": {
+    "repo": "OpenVINO/whisper-tiny-int8-ov",
+    "sha": "a850762d97243dee30f46ca309720541af619ab0",
+    "title": "Whisper Tiny",
+    "kind": "transcribe",
+    "ram": 4,
+    "quant": "INT8",
+    "files": [
+      [
+        "added_tokens.json",
+        34604,
+        "9715fd2243b6f06a5858b5e32950d2853f73dd5bc201aafcf76f5082a2d8acd1"
+      ],
+      [
+        "config.json",
+        1320,
+        "0fa6716cbf0b29c17170bd357c40392e4028839fddfe67ec15fc58a20315b567"
+      ],
+      [
+        "generation_config.json",
+        3742,
+        "fc88d71574a6d528db596db83093f5ad56371518e78d3e117f77951356bc0419"
+      ],
+      [
+        "merges.txt",
+        493869,
+        "2df2990a395e35e8dfbc7511e08c12d56018d8d04691e0133e5d63b21e154dc6"
+      ],
+      [
+        "normalizer.json",
+        52666,
+        "bf1c507dc8724ca9cf9903640dacfb69dae2f00edee4f21ceba106a7392f26dd"
+      ],
+      [
+        "openvino_config.json",
+        443,
+        "a029ed680bfd4ec047e3efa398b917b72b7b1c089e96af1399da2a7b51264818"
+      ],
+      [
+        "openvino_decoder_model.bin",
+        29849907,
+        "c107778fc23930d2f3cc36f8cad42f10b84a7cadb573f2dca76ce9277401f4c3"
+      ],
+      [
+        "openvino_decoder_model.xml",
+        389347,
+        "260490e8c546dfe3e9cee5068d8bb51093c08d76f625809de236251d069e09a0"
+      ],
+      [
+        "openvino_detokenizer.bin",
+        736181,
+        "2542d1fe6c4c5d838e7b7c61b24996b94ae0cb54e64ff6dbaab2b9dd5ddd7ca0"
+      ],
+      [
+        "openvino_detokenizer.xml",
+        9699,
+        "bdb1ca4c67fb1dda63ebaca77704999312b744df3645ea72e3f0b4c2c83ee97f"
+      ],
+      [
+        "openvino_encoder_model.bin",
+        10040176,
+        "f0791bd7ff6da4f6daa7be62bc7b266595011186c1d388c361e97392335874a9"
+      ],
+      [
+        "openvino_encoder_model.xml",
+        203118,
+        "9c06fbbefabf0af98206186d63a2852058b53c54d19cccb901237b055226bf06"
+      ],
+      [
+        "openvino_tokenizer.bin",
+        1898933,
+        "846f3c65f7a71f120fce7aaaf41b342f0767eb13e3c4e7c2a54f1d49b5c38fda"
+      ],
+      [
+        "openvino_tokenizer.xml",
+        27011,
+        "77e8c61148513f4f81c0c23ec23d1e82d1c20bea72491ac222a0ded74e6e8dc9"
+      ],
+      [
+        "preprocessor_config.json",
+        356,
+        "994838f1fa6462c8b9b3c90edada831f11f3dd8b4664634e18f4694d005c9dbf"
+      ],
+      [
+        "special_tokens_map.json",
+        2194,
+        "e67ae3a0aaa99abcd9f187138e12db1f65c16a14761c50ef10eef2c174a7a691"
+      ],
+      [
+        "tokenizer.json",
+        3930494,
+        "7b469ff15eb7816315aa45eec391f5943d639b9d73d110f5c003df5192fd54e3"
+      ],
+      [
+        "tokenizer_config.json",
+        282713,
+        "21a4fc0483c14b87f4e0bbc177a9a357479bfa7c95aaf21ad53d71e9c5afafb9"
+      ],
+      [
+        "vocab.json",
+        835550,
+        "8f680bba319e01a653d2e8a5dbc17a9157179e0576e6ce74ce0c06356c6e24f9"
+      ]
+    ]
+  }
+}

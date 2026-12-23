@@ -1,191 +1,121 @@
-# Model Scout
+# Model Scout 3.0
 
-Model Scout is a bar widget and panel for Omarchy 4.6. It runs in the host shell.
-It compares public Hugging Face GGUF repositories and complete local media
-pipelines with the memory and server software available on the current machine.
+Model Scout is an Omarchy panel for finding local AI models, choosing a device, and comparing performance on your own machine. Start with **Discover** for a recommendation or **Library** to use files you already have.
 
-![Model Scout image pipelines](preview.png)
+![Discover with a local recommendation and a catalog of models that fit the machine](preview.png)
 
-## NPU and speech in 2.1.0
+## Get started
 
-Select **NPU** to see Intel OpenVINO Qwen3 INT4 options. The panel checks
-OpenVINO device enumeration and GenAI availability. It ranks models that
-fit first, then prefers downloads already on disk and larger models. The
-5, 7 and 10 GiB thresholds for 0.6B, 1.7B and 4B are estimates for shared
-system memory. The first prompt can take several minutes to compile.
-**Ask NPU** runs a single local prompt with up to 512 new tokens. The
-adapter explicitly selects NPU. GPU server settings remain unchanged.
+1. Open **Model Scout** from Apps or click the telescope in the bar.
+2. Choose **Auto**, **CPU**, **GPU**, or **NPU**. Under **Optimize for**, choose a goal such as Coding, Battery saver, Fastest measured, Vision, or Transcription.
+3. Select **Try model** for a local pick. A downloaded catalog entry opens its Library details. Choose **Download** only when you want a new model.
+4. In **Playground**, type a prompt and press **Ctrl+Enter**. Turn on **Compare** to run the same prompt on two models or devices in sequence.
+5. Open **Benchmarks** for a repeatable comparison. **Hardware** shows memory, device activity, runtime status, privacy settings, and repair choices.
 
-The adapter checks the existing `~/Work/pi-model-stack/npu/.venv` first
-and otherwise uses system Python. OpenVINO GenAI and an accessible NPU
-driver are required. Pinned configurations and weights are verified before
-inference. Scout looks in the stack NPU directory, `data/npu`, and matching
-Hugging Face snapshots. It caches compiled models in
-`~/.cache/model-scout/openvino`. New weights download only on Install.
+**Ctrl+1** through **Ctrl+5** select the five tabs. **Ctrl+6** opens Downloads. **Esc** backs out of a confirmation or variant selector before closing the panel.
 
-**Speech** uses existing Kokoro and whisper.cpp installations under
-`~/Work/pi-model-stack`. Save WAV writes to ~/Music. Transcribe takes a
-local audio path. Both actions run locally on CPU without opening a server.
-If neither tool is available, Speech returns to catalog browsing.
+## Installation and upgrades
 
-**Library** shows downloaded local models as well as GPU servers. GGUF
-entries match by size and SHA-256 across revisions and renamed files.
-A downloaded variant is selected first. When a bundle adds a projector,
-**Add** shows the estimated missing bytes. Verified weights are shared
-through hard links on the same filesystem. Different quantizations remain
-separate. Browsing checks sizes and recorded hashes. Starting a model
-verifies the actual contents.
+Use Omarchy 4.6 with Python 3.11 or newer. The Python control panel uses the standard library. Individual inference engines have separate requirements in the [compatibility guide](COMPATIBILITY.md).
 
-## Install
+For a packaged build, put the archive and its checksum in the same directory and run these commands there. Stop any active installation or repair first. The archive contains just the plugin directory and its release files. Extracting it over a v2.1.0 installation preserves the existing `data/` directory.
 
-Place the repository contents directly under
-`~/.config/omarchy/plugins/io.github.xxtj1xx.model-scout/`. With the standard Omarchy installation,
-run the following commands as the desktop user.
+```sh
+sha256sum --check model-scout-v3.0.0.tar.gz.sha256 &&
+  mkdir -p "$HOME/.config/omarchy/plugins" &&
+  tar -xzf model-scout-v3.0.0.tar.gz -C "$HOME/.config/omarchy/plugins"
+```
+
+From source, use the checkout as a development directory and build an archive with `python3 -B release.py build`. The default output directory is the parent of the checkout.
+
+To enable the panel and Apps entry on a new installation, run the following as the desktop user.
 
 ```sh
 cd "$HOME/.config/omarchy/plugins/io.github.xxtj1xx.model-scout" || exit 1
-omarchy plugin validate "$PWD"
+omarchy plugin validate "$PWD" || exit 1
 omarchy-shell shell rescanPlugins
 omarchy bar put io.github.xxtj1xx.model-scout --section right
 mkdir -p "$HOME/.local/share/applications"
 sed "s|@PLUGIN_DIR@|$PWD|g" launcher.desktop.in > "$HOME/.local/share/applications/io.github.xxtj1xx.model-scout.desktop"
 ```
 
-Requirements include the Omarchy shell, Python 3.11 or later and Linux procfs.
-For inference, install Omarchy local AI with its runtime and recipe TOMLs,
-rootless Podman, appropriate GPU drivers and the corresponding pinned runtime
-images. Scout never pulls a container while browsing. A machine without a
-verified GPU server can still browse. The optional pi extension from the
-original installation is separate from this repository.
+Reopen with `omarchy-shell shell summon io.github.xxtj1xx.model-scout`. On an upgrade, the existing widget placement is preserved.
 
-## Use
+## Finding and reusing models
 
-- Click the telescope to toggle the panel, or find **Model Scout** in Apps.
-  Escape, the close button and a click outside dismiss it. The IPC command is
-  `omarchy-shell shell toggle io.github.xxtj1xx.model-scout`.
-- Type to filter locally. Enter or **Search HF** sends the query to Hugging
-  Face. Clear it to return to popular results. Results are bounded, with up
-  to 25 search hits plus matching packaged pipelines. The 24-hour local cache
-  retains stale results if a refresh fails. The metadata scan contacts the
-  public Hub for repo, revision, file and base configuration metadata.
-- Select a quant or **Pipeline** to inspect files, exact byte-derived download
-  sizes and estimated memory. **Fits my machine** limits results to eligible
-  choices, including those that could run after freeing memory. Clear it to
-  browse unsupported tasks and restricted models.
-- Only **Install** fetches weights. It checks every pinned source again,
-  requires public, ungated MIT or Apache metadata, checks space including
-  1 GiB of spare disk, and hashes each file against the Hub SHA-256. A failed
-  transfer leaves no new library entry. Repeat Install to reuse verified parts
-  and restart the incomplete file. Disk estimates credit complete-size files.
-  Install verifies their hashes and rechecks free space before downloading. Availability can change after a scan.
-- Installation tries to start the server if there is room. **Library** shows
-  the local port and Start/Stop controls. Select **Installed** or **Running**
-  in the catalog to open it. If Podman status is unknown, use **Retry**
-  to check again before starting or stopping a server. Shell hot reload can dismiss the
-  panel when the installation is committed. The worker runs independently.
-  Reopen the panel to see its result. Closing the panel leaves servers running.
-- Servers publish only on 127.0.0.1. Send the contents of `data/key` as a
-  Bearer token, never share it. Containers have a read-only root and weight
-  mount, dropped capabilities, no new privileges and the required devices.
-  Startup tests rejection without the key and API-specific readiness with it.
-  Metadata, signatures and memory estimates cannot guarantee model quality,
-  parser safety, architecture support or generation speed.
+**Discover** shows two kinds of recommendations. The top pick comes from the local library. Catalog picks use the hardware profile, current and potential memory fit, quantization, download counts, likes, and release date. A local benchmark is required for **Fastest measured**. The other goals can use estimates. Coding and reasoning picks use model names as hints and label a general-purpose fallback when needed.
 
-## Live recommendations
+Type to filter cached results. **Search HF** or **Enter** submits a public Hugging Face search while online. A blank search returns to popular results. **Fits my machine** includes choices that could fit after freeing memory. The variant menu lists files, size, estimated memory, and any blockers. Scout favors an available local quantization before suggesting another one.
 
-Each category opens with the highest ranked eligible file set. A pick uses
-the same install action as its row. Current fit wins over a potential fit.
-For language models the picker skips extreme one- and two-bit quants,
-prefers Q4 or better over Q3 and rewards at least 15% spare memory in the
-required pools. Among comparable choices it prioritizes Q4, then scores
-log-scaled downloads (70%) and likes (30%), with newer updates breaking ties.
-Media picks require complete matching bundles. Scores are popularity and
-memory heuristics, not performance measurements. No eligible pick means an
-explanation with no Install action. Typing a local filter hides the cards
-until you clear it or run the new Hub search.
+![Library with a source filter and device-specific measurements](docs/library.png)
 
-## Inference paths
+The library reads Scout installations, Pi models, Omarchy local models, Ollama manifests, the Hugging Face Hub cache, llama.cpp caches, and `~/models` or `~/Models`. The [compatibility guide](COMPATIBILITY.md) lists paths and supported formats. Files owned by other apps stay read-only.
 
-| Group | Server and model requirements |
+- **Downloaded ✓** uses known file sizes and SHA-256 values across names and repository revisions. A managed entry can also show **Installed ✓** or **Running ✓**. A failed server lookup shows **Status unknown** and a retry action.
+- **Verify** reads the files. For loose files with no manifest, it records a local fingerprint. The first run also checks unverified weights. Matching loose GGUFs are checked by size and hash before an explicit download. When a complete external model can run in place, Scout uses it without copying it.
+- **Add** shows the estimated missing bytes for an incomplete match such as a missing vision projector. Managed weights can share hard links. External components needed for a separate managed bundle are copied independently after verification.
+- **Updates** checks the original managed repositories. Review the revision, quantization, and estimated transfer before installing alongside the existing model. An optional daily check runs only when the panel opens. It never installs automatically.
+- **Repair** requests the original pinned files and replaces damaged or missing components after verification. **Remove** moves a managed installation to **Storage**. Restore it there or confirm permanent deletion to reclaim unshared disk space. Old unclaimed partial files require separate confirmation.
+
+## Downloads
+
+Downloads run one at a time in a background worker. The panel can be closed while the queue runs. Each job shows progress, transfer rate and estimated time when available. **Pause** keeps the partial data. **Resume** requests the remaining bytes and checks the returned range. If the server only supports full transfers, the current file restarts. Interrupted jobs can be resumed after restarting the shell.
+
+The worker checks pinned sources, remaining disk space with a 1 GiB margin, exact byte counts, SHA-256, and GGUF headers where applicable. Cached estimates can change after verification. A failed transfer never adds an incomplete GGUF installation to the library. **Cancel** discards the job's unfinished data. **Clear** removes a finished queue entry.
+
+## Playground and device routing
+
+![Comparison of the same prompt on Intel NPU and Vulkan GPU](docs/playground.png)
+
+Each submission rechecks availability, power, temperature, RAM, and GPU memory. Auto considers recorded throughput and the selected goal. **Summarize** requests three bullets and favors a compatible Intel NPU. A busy device is reserved until its worker exits. Short tests use separate processes and do not change the settings of a running server. A and B run in sequence to reduce peak memory.
+
+- **Text and code** use a temporary, authenticated llama.cpp session or OpenVINO GenAI. The native CPU and GPU sessions stream text into the panel.
+- **Vision** accepts a local PNG or JPEG up to 8 MiB and a model with a matching projector.
+- **NPU** offers pinned Qwen3 INT4 bundles and Whisper Tiny INT8. The first NPU session may spend time compiling. Select **Use** for a local bundle. **Ask NPU** sends a text prompt. **Transcribe** accepts a local audio file.
+- **Speech** uses Kokoro for local WAV synthesis in `~/Music`. Whisper Large v3 Turbo runs on CPU. The optional NPU Whisper Tiny route accepts clips up to five minutes. Supported inputs are WAV, MP3, FLAC and OGG, subject to the installed decoder.
+- **Image generation and music** use separately installed, compatible Omarchy server recipes. Start them from Library and use their local APIs. They require their complete model bundles.
+
+![NPU selector with local models and pinned OpenVINO choices](docs/npu.png)
+
+## Measurements
+
+![Stored benchmark runs with throughput, first-token delay, load time and memory](docs/benchmark.png)
+
+Each benchmark runs a fixed prompt with a 64-token maximum and three short answer checks. Compare generation rate, first-token delay, load time, peak process RSS, GPU buffers when reported, CPU temperature and optional whole-machine battery draw. The checks distinguish an answer from an exact-format response. Three questions cannot measure overall model quality.
+
+Select A or B and then a history row to change that side. Only matching hardware, runtime and model signatures inform current suggestions. The history retains up to 250 measurements. See [how the metrics work](COMPATIBILITY.md#interpreting-results) before comparing backends.
+
+## Privacy and local storage
+
+**Hardware → Offline mode** disables Hub searches, refreshes, runtime downloads and model update checks. Pause active transfers first. Already installed models and cached catalog entries remain usable. The private/offline recommendation goal favors an available local run. The global network switch lives in Hardware.
+
+The default online catalog fetches public model metadata on demand and caches it for 24 hours. Explicit search terms and repository lookups go to Hugging Face. Prompts, audio and local images are processed on the machine. Scout sends prompts to local workers through standard input and keeps the current answer in the panel. It saves benchmark measurements without prompts or answers. **Clear** clears the current Playground session.
+
+**Export diagnostics** writes a JSON report to `~/Downloads` after confirmation. It contains runtime flags, memory and disk totals, thermal status and model or transfer counts. It excludes model names, paths, prompt content, credentials, and environment variables.
+
+| Location | Contents |
 | --- | --- |
-| Text / Coding | llama-server, OpenAI-compatible `/v1/chat/completions`. The optional existing pi provider reads `data/library.json`. Use `/reload` then `/model`. |
-| Vision / Multimodal | llama-server with a compatible same-revision projector passed via `--mmproj`. Use a multimodal API client for images. The original pi extension advertises text input only. Missing or ambiguous projectors block installation. |
-| Image | sd-server and an Omarchy image recipe such as FLUX.2 Klein or Z-Image Turbo. Includes diffusion weights, text encoder and VAE. Use `/v1/images/generations`. |
-| Music / Audio | ace-server with the complete ACE-Step recipe including LM, DiT, embedding model and VAE. Inspect `/props`, then use the server's `/lm` and `/synth` protocol. |
-| Speech | Local Kokoro synthesis and Whisper transcription when installed. Other speech repositories are browse-only. |
+| `data/` inside the plugin | Managed weights, library records, server key, pinned NPU files and recovery folders |
+| `data/__pycache__/` | Rebuildable metadata, file fingerprints, locks and partial managed transfers, outside the shell's reload watcher |
+| `$XDG_STATE_HOME/model-scout`, normally `~/.local/state/model-scout` | Settings, persistent transfer queue and benchmark history |
+| `~/.cache/model-scout/openvino` | Compiled NPU cache |
 
-Media entries use `data/media.json`, separate from pi chat models. Other media
-GGUFs remain visible with weight-only estimates. A standalone component is
-insufficient to run a pipeline. Runtime and recipe selection comes from
-`/usr/share/omarchy-local-ai/`. A compatible image must pass a real device probe.
-The optional local `data/engines` cache can provide hash-pinned media executables
-from the matching Omarchy OCI layers on a verified identical base. These local
-binaries, licenses and patch archives stay out of the published source tree.
+Keep the plugin data directory private. Replacing or deleting it can remove model weights, server credentials and recoverable files. A development checkout uses its own state. The runtime archive excludes all user data.
 
-## Memory estimates
-
-The scanner reads `omarchy-models profile` and `/proc/meminfo`. It considers
-local GPUs individually, preferring a device with more verified runtime
-paths, then measurable headroom and capacity. It never adds multiple cards.
-Runtime TOMLs specify compatible GPU classes, compute capabilities, device
-nodes and server arguments. Probes cover Vulkan render nodes, CUDA via CDI
-and compatible ROCm images with KFD. Device counters come from sysfs,
-GPUActive, nvidia-smi or the Omarchy xe helper when available. Missing
-telemetry is not assumed to mean all device memory is free.
-
-- Text and vision use actual shard bytes plus the selected projector plus
-  an F16 KV estimate. The latter is 32,768 tokens × full attention layers ×
-  KV heads × head dimension × 2 tensors × 2 bytes. Missing dimensions use a
-  rough parameter-count estimate marked **rough**. The server context is
-  capped at the advertised context length if it is shorter.
-- Shared memory counts these bytes once. llama.cpp can place layers on the
-  CPU when the GPU-addressable subset is smaller. Device-only media workloads
-  must also fit the detected GPU limit. The shared recipe peak is at least
-  the bundle size. GPU memory is never added to RAM on a shared system.
-- For a discrete device, the chat estimate budgets up to 90% of available
-  VRAM for offload and puts the remainder plus 512 MiB of working space in
-  host memory. The later-fit estimate uses total VRAM. These are planning
-  assumptions. llama.cpp chooses the actual layer split. Media uses each
-  recipe's distinct host and device peak values and its matching offload
-  arguments. Scout picks the best feasible variant.
-- **Fits now** requires the host allocation below available RAM and required
-  GPU allocation within current headroom. **Fits if you free RAM** requires
-  the host allocation below total RAM minus 4 GiB and GPU allocation within
-  device capacity. This can require freeing VRAM too. **Won't fit** blocks
-  installation. Without a working runtime, browsing remains available.
-
-## Development and publishing
+## Development
 
 ```sh
-python -B test_scout.py
+python3 -B -m unittest discover
+python3 -B tests/panel_test.py
+python3 -B tests/panel_test.py --compact --light
+python3 -B lint.py
 omarchy plugin validate "$PWD"
-python -B lint.py
-omarchy-shell shell rescanPlugins && omarchy plugin list --json
+python3 -B release.py check
+python3 -B release.py build --output ../packages
 ```
 
-The lint helper calls Qt's qmllint with the installed shell import path and
-a temporary copy of its actual Ui and Commons modules under the virtual
-`qs` namespace. It checks all plugin QML with no warning suppressions or symlinks.
-The test suite uses synthetic weights. No account, model download or server
-start is required. Publishing requires a public repository and marketplace
-review. Never commit `data/`, credentials, weights or bytecode. The Python
-worker keeps refreshable metadata, temporary transfers, progress and runtime
-IDs under `data/__pycache__/` so Quattro's code watcher ignores routine writes.
+The release command runs the offline acceptance checks, including the real QML components with simulated process events in Qt Test. Tests use temporary files, small synthetic weights and loopback HTTP. Qt checks need the installed Omarchy shell modules, `qmllint` and `qmltestrunner`. The builder uses an explicit file list, compares two archive writes, verifies all files after extraction, and imports the packaged Python entry points. See [release notes](CHANGELOG.md).
 
-## Remove completely
+To retire the plugin, stop its servers and finish or cancel active transfers. Remove the widget through Omarchy's bar settings and remove the Apps entry. Back up any managed weights and private data you need before removing the plugin folder. Models discovered from other tools stay in their original locations.
 
-1. Let an active download finish or interrupt its worker and stop each server
-   from Library. Check `podman ps --filter label=io.github.xxtj1xx.model-scout` for remaining
-   Scout containers. Stop only those containers.
-2. Remove the Model Scout widget in bar settings or remove just its
-   `{"id":"io.github.xxtj1xx.model-scout"}` entry from the bar layout in
-   `~/.config/omarchy/shell.json`.
-3. Delete `~/.local/share/applications/io.github.xxtj1xx.model-scout.desktop` and
-   `~/.config/omarchy/plugins/io.github.xxtj1xx.model-scout/`. This deletes all downloaded
-   weights, the private key, cached servers and metadata.
-4. If installed separately, remove `~/.pi/agent/extensions/model-scout.ts`
-   and reload pi. Run `omarchy-shell shell rescanPlugins`.
-
-The MIT license covers the plugin source. Third-party engines and models
-retain their respective licenses.
-
+The MIT license covers the plugin source. Models, runtimes and auxiliary software retain their respective licenses.

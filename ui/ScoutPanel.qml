@@ -9,575 +9,728 @@ import Quickshell.Io
 import Quickshell.Wayland
 
 Item {
+    readonly property var popupColors: Commons.Color.popups
     id: root
     property var shell: null
     property var manifest: null
     property bool opened: false
-    readonly property string dir: Quickshell.env("HOME") + "/.config/omarchy/plugins/io.github.xxtj1xx.model-scout/"
-    readonly property var helper: ["python", "-B", dir + "scout.py"]
-    readonly property real gib: 1073741824
-    property var hw: ({})
-    property var lib: ({items:{}})
-    property var db: ({rows:[]})
-    readonly property var popupPalette: Commons.Color.popups
-    readonly property var typeface: Commons.Style.font
-    readonly property var theme: ({bg:popupPalette.background, fg:popupPalette.text,
-                                   accent:Commons.Color.accent, warning:Commons.Color.warning,
-                                   font:typeface.family})
-    property color fg: theme.fg
-    property color bg: theme.bg
-    property color accent: theme.accent
-    property color warn: Qt.tint(theme.warning, Qt.rgba(fg.r,fg.g,fg.b,0.38))
-    property color muted: Qt.tint(bg, Qt.rgba(fg.r,fg.g,fg.b,0.72))
-    property color track: Qt.tint(bg, Qt.rgba(fg.r,fg.g,fg.b,0.12))
-    property int group: -1
-    property bool fits: false
-    property string scope: ""
-    property var pending: null
-    property string progress: ""
-    property var choices: ({})
-    property var expanded: null
-    property bool libraryMode: false
-    property bool npu:false
-    property string localKey:""
-    readonly property bool localMode: !libraryMode && (npu || (group===4 && !!hw.local?.speech.length))
-    readonly property var localOptions: npu ? hw.local?.models || [] : hw.local?.speech || []
-    readonly property var currentLocal: localOptions.find(m=>m.local && m.key===localKey) || localOptions.find(m=>m.local)
-    readonly property string selectedKey:currentLocal?.key || ""
-    onSelectedKeyChanged: { if (prompt) prompt.text="" }
-    Process {
-        id:inference
-        property string payload:""
-        onStarted:{ write(payload); payload=""; stdinEnabled=false }
-        stdout:SplitParser { onRead: line => response.text=JSON.parse(line).text }
-        onExited: code => { if (code) response.text="Local inference stopped · check runtime and memory" }
+    readonly property string dir: {
+        const url=String(Qt.resolvedUrl("../"))
+        return url.startsWith("file://") ? decodeURIComponent(url.slice(7)) :
+            Quickshell.env("HOME")+"/.config/omarchy/plugins/io.github.xxtj1xx.model-scout/"
     }
-    property var groups: ["Text / Coding", "Vision / Multimodal", "Image", "Music / Audio", "Speech"]
-    property var verdicts: ["FITS NOW", "FITS IF YOU FREE RAM", "WON'T FIT"]
+    readonly property var helper: ["python3","-B",dir+"desk.py"]
+    Commons.Translations { id:strings; directory:Qt.resolvedUrl("../i18n") }
+    function t(key) { return strings.t(key,key) }
     function s(n) { return Commons.Style.space(n) }
-    function gb(n) { return (n/gib).toLocaleString(Qt.locale(), 'f', 2) }
-    function amount(n) {
-        return n < gib/100 ? (n/1048576).toFixed(2)+" MiB" : gb(n)+" GiB"
-    }
-    function count(n) { return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",") }
-    function costs(row,q) {
-        if (q.device>0 && !hw.unified)
-            return amount(q.host)+" RAM + "+amount(q.device)+" VRAM"
-        if (row.recipe) return amount(q.host)+" peak · "+amount(q.device)+" GPU"
-        return row.kv ? gb(q.size)+" + "+gb(row.kv)+" KV = "+amount(q.host) : amount(q.size)
-    }
-    readonly property var engines: ["chat","vision","sdcpp","acestep","speech"]
-    function available(n) { return !!hw.runtimes?.includes(engines[n]) }
-    function reason(row,q) { return q.blocked }
-    function install(row,index) {
-        act(["install",db.key,row.repo,row.sha,String(index),row.recipe])
-    }
-    function showLibrary() { library.running=true; libraryMode=true }
-    function installedItem(repo,sha,files) {
-        if (!files) return null
-        if (!files.length || files.some(f=>!f[2])) return null
-        const identity = entries => entries.map(f=>f[1]+"-"+f[2]).sort().join("|")
-        const wanted=identity(files)
-        for (const uid in lib.items) {
-            const item=lib.items[uid]
-            if (item.complete && item.files && identity(item.files)===wanted) return item
+    readonly property real gib:1073741824
+    readonly property color fg:popupColors.text
+    readonly property color bg:popupColors.background
+    readonly property color accent:Commons.Color.accent
+    readonly property color warn:Qt.tint(Commons.Color.warning,Qt.rgba(fg.r,fg.g,fg.b,.22))
+    readonly property color muted:Qt.tint(bg,Qt.rgba(fg.r,fg.g,fg.b,.7))
+    readonly property color track:Qt.tint(bg,Qt.rgba(fg.r,fg.g,fg.b,.115))
+    readonly property color surface:Qt.tint(bg,Qt.rgba(fg.r,fg.g,fg.b,.047))
+    readonly property color highlight:Qt.tint(bg,Qt.rgba(accent.r,accent.g,accent.b,.09))
+    readonly property bool narrow:card.width<s(845)
+    readonly property bool shortView:card.height<s(660)
+    property int page:0
+    property int group:-1
+    property bool fits:false
+    property bool started:false
+    property bool refreshOnOpen:true
+    property var board:({})
+    property var hw:({})
+    property var sensors:({})
+    property var models:[]
+    property var lib:({items:{}})
+    property var db:({rows:[]})
+    property var jobs:[]
+    property var choices:({})
+    property var expanded:null
+    property var pending:null
+    property var alert:null
+    property string scope:""
+    property string progress:""
+    property string message:""
+    property bool failure:false
+    property string device:"Auto"
+    property string goal:"balanced"
+    property string libraryKey:""
+    property bool pendingScan:false
+    property bool updateChecked:false
+    property bool serverPending:false
+    property bool stopPending:false
+    readonly property bool online:board.prefs?.online!==false
+    readonly property bool busy:controller.running
+    readonly property bool testing:play.busy
+    readonly property bool benchmarking:bench.busy
+    readonly property var activeJobs:jobs.filter(j=>["queued","checking","downloading","pausing","cancelling","committing"].includes(j.state))
+    readonly property var tabs:[t("Discover"),t("Library"),t("Playground"),t("Benchmarks"),t("Hardware")]
+    readonly property var groups:[t("Text / Code"),t("Vision"),t("Image"),t("Music"),t("Speech")]
+    readonly property var devices:["Auto","CPU","GPU","NPU"]
+    readonly property var localSpeech:(hw.local?.speech||[]).concat((hw.local?.models||[]).filter(m=>m.kind==="transcribe" && m.local))
+    readonly property var engines:["chat","vision","sdcpp","acestep","speech"]
+    readonly property var goals:["balanced","coding","reasoning","fastest","battery","private","downloaded","npu","image","vision","speech","transcribe","music","summarize"]
+    readonly property var goalLabels:[t("Best overall"),t("Coding"),t("Reasoning"),t("Fastest measured"),t("Battery saver"),t("Private offline"),t("Downloaded"),t("Intel NPU"),t("Image generation"),t("Vision"),t("Text to speech"),t("Transcription"),t("Music"),t("Summarize")]
+    readonly property var verdicts:[t("Fits now"),t("Free memory first"),t("Over budget")]
+    readonly property var suggestion:board.picks?.[device]?.[goal] || null
+    readonly property var chosen:modelFor(suggestion?.key)
+    readonly property var localIndex:{
+        let index={}
+        for (let m of models) {
+            if (!m.complete || !m.hashes?.length || m.hashes.length!==m.files) continue
+            const signature=m.hashes.map(f=>f[0]+"-"+f[1]).sort().join("|")
+            if (!index[signature]) index[signature]=m
         }
-        return null
+        return index
+    }
+    function gb(n) { return ((n||0)/gib).toLocaleString(Qt.locale(),'f',2) }
+    function amount(n) {
+        if (n===undefined || n===null) return "—"
+        if (n===0) return "0 B"
+        if (n<1048576) return (n/1024).toFixed(1)+" KiB"
+        return n<gib ? (n/1048576).toFixed(1)+" MiB" : gb(n)+" GiB"
+    }
+    function count(n) { return Number(n||0).toLocaleString(Qt.locale(),'f',0) }
+    function date(n) { return n ? Qt.formatDateTime(new Date(n*1000),"MMM d, hh:mm") : "—" }
+    function modelFor(key) { return models.find(m=>m.key===key) || null }
+    function usable(m) { return !!m && m.routes.some(r=>!r.blocked) }
+    function routeLabel(m) { return m.routes.map(r=>r.device).join(" / ") || t("Inventory only") }
+    function kindLabel(kind) {
+        const labels={text:"Text",vision:"Vision",npu:"Text",speech:"Text to speech",transcribe:"Transcription",
+                      embedding:"Embeddings",reranker:"Reranking",image:"Image",music:"Music",weights:"Weights"}
+        return t(labels[kind] || "Model")
+    }
+    function available(n) {
+        const native=n<2 && !!hw.native?.cpu && (n===0 || !!hw.native?.vision)
+        if (device==="CPU") return native
+        return !!hw.runtimes?.includes(engines[n]) || (native && (device==="Auto" || !!hw.native?.gpu))
+    }
+    function costs(row,q) {
+        if (q.device>0 && !hw.unified) return amount(q.host)+" RAM + "+amount(q.device)+" VRAM"
+        if (row.recipe) return amount(q.host)+" peak · "+amount(q.device)+" GPU"
+        return amount(q.size)+" weights · "+amount(q.host)+" incl. KV"
+    }
+    function installedItem(repo,sha,files) {
+        if (!files?.length || files.some(f=>!f[2])) return null
+        return localIndex[files.map(f=>f[1]+"-"+f[2]).sort().join("|")] || null
     }
     function hasWeights(q) {
-        const f=q.files[0]
-        return !!f?.[2] && Object.values(lib.items).some(item=>item.complete &&
-            item.files.some(existing=>existing[1]===f[1] && existing[2]===f[2]))
+        const f=q.files?.[0]
+        return !!f?.[2] && models.some(m=>m.complete && m.hashes.some(h=>h[0]===f[1] && h[1]===f[2]))
     }
     function selected(row) {
-        let idx = choices[row.repo]
-        if (idx !== undefined && row.quants[idx] && (!fits || !reason(row,row.quants[idx]))) return idx
-        let downloaded=row.quants.findIndex(q=>installedItem(row.repo,row.sha,q.files))
-        if (downloaded>=0) return downloaded
-        downloaded=row.quants.findIndex(q=>hasWeights(q))
-        if (downloaded>=0) return downloaded
-        let best = row.quants.findIndex(q => /Q4_K_M/i.test(q.label) && q.rank===0)
-        if (fits && (best<0 || reason(row,row.quants[best]))) return Math.max(0,row.quants.findIndex(q=>!reason(row,q)))
-        return best >= 0 ? best : 0
+        let idx=choices[row.repo+"|"+row.recipe]
+        if (idx!==undefined && row.quants[idx] && (!fits || !row.quants[idx].blocked)) return idx
+        let i=row.quants.findIndex(q=>installedItem(row.repo,row.sha,q.files))
+        if (i<0) i=row.quants.findIndex(q=>hasWeights(q) && !q.blocked)
+        if (i<0) i=row.quants.findIndex(q=>/Q4_K_M/i.test(q.label) && !q.blocked && q.rank===0)
+        if (i<0) i=row.quants.findIndex(q=>!q.blocked && q.rank===0)
+        if (i<0) i=row.quants.findIndex(q=>!q.blocked)
+        return Math.max(0,i)
+    }
+    function install(row,index) {
+        const q=row.quants ? row.quants[index] : row
+        const item=installedItem(row.repo,row.sha,q.files)
+        if (item) { showLibrary(item.key); return }
+        act(["download",db.key,row.repo,row.sha,String(index),row.recipe,q.fingerprint||"",device])
+    }
+    function storage() {collection.section=2; page=1}
+    function showLibrary(key="") { collection.focusModel(key); page=1 }
+    function useModel(key,d="Auto",task="balanced") {
+        const m=modelFor(key)
+        if (m && ["music","image"].includes(m.kind)) { showLibrary(key); return }
+        if (testing) { page=2; return }
+        play.selectModel(key,d,task)
+        page=2
+    }
+    function benchmark(key,d="Auto") { bench.selectModel(key,d);page=3 }
+    function selectDevice(d) {
+        if (device===d) return
+        let old=device
+        device=d
+        if (d==="NPU") { goal="npu";group=-1 }
+        else {
+            if (goal==="npu") goal="balanced"
+            if (old!==d) load(scope,false,"cache")
+        }
+    }
+    function selectGoal(value) {
+        goal=value
+        if (value==="npu") { selectDevice("NPU"); return }
+        if (device==="NPU" && ["image","vision","speech","music"].includes(value)) selectDevice("Auto")
+        group=({"coding":0,"reasoning":0,"image":2,"vision":1,"music":3,"speech":4,"transcribe":4})[value] ?? -1
     }
     function open(payload) {
-        search.text = ""
-        opened = true
-        library.running = true
-        load("", false)
-        Qt.callLater(() => search.forceActiveFocus())
+        opened=true
+        refreshOnOpen=true
+        updateChecked=false
+        rescan()
+        Qt.callLater(()=>{if (page===0 && search.visible) search.forceActiveFocus();else card.forceActiveFocus()})
     }
-    function close() {
-        opened = false
-    }
+    function close() { opened=false; alert=null; expanded=null }
     function dismiss() {
         if (shell) shell.hide("io.github.xxtj1xx.model-scout")
         else close()
     }
-    function load(q, refresh, background=false) {
-        if (catalog.running) {
-            if (!background || !pending) pending = {query:q,refresh:refresh,background:background}
-            return
-        }
-        expanded = null
-        if (q !== scope) {
-            db = {rows:[]}
-            group = -1
-            choices = {}
-            scope = q
-        }
-        if (!background) libraryMode = false
-        progress = "Connecting to Hugging Face…"
-        catalog.command = helper.concat(["browse",q]).concat(refresh ? ["refresh"] : [])
-        catalog.running = true
+    function notify(text,error=false) {
+        message=text; failure=error
+        expiry.restart()
+    }
+    function confirm(title,detail,label,args,danger=false) {
+        alert={title:title,detail:detail,label:label,args:args,danger:danger}
+        cancelAlert.forceActiveFocus()
+    }
+    function rescan() {
+        if (dashboard.running) {pendingScan=true;return}
+        dashboard.running=true
+    }
+    function load(q,refresh=false,mode="") {
+        if (catalog.running) {pending={query:q,refresh:refresh,mode:mode};return}
+        if (q!==scope) {db={rows:[]}; choices={};scope=q;group=-1}
+        expanded=null
+        progress=online && mode!=="cache" ? t("Checking Hugging Face…") : t("Reading local catalog…")
+        catalog.command=helper.concat(["browse",q,refresh?"refresh":mode,device==="NPU"?"Auto":device])
+        catalog.running=true
     }
     function act(args) {
-        lib = {items:lib.items, busy:true, stopping:args[0]==="stop", message:"Working…"}
-        Quickshell.execDetached(helper.concat(args))
+        if (args[0]==="start" && activeJobs.length) {
+            notify(t("Pause active downloads before starting a server"),true)
+            return
+        }
+        if (args[0]==="stop" || args[0]==="start") {
+            if (args[0]==="stop") stopPending=true; else serverPending=true
+            Quickshell.execDetached(helper.concat(args))
+            notify(args[0]==="stop"?t("Stopping server…"):t("Starting server…"))
+            serverDelay.restart()
+        } else if (!controller.running) {
+            controller.operation=args[0]
+            controller.command=helper.concat(args)
+            controller.running=true
+            notify(t("Working…"))
+        } else notify(t("Wait for the current action"),true)
     }
-    readonly property var filteredRows: {
-        let needle = search.text.trim().toLowerCase()
-        if (libraryMode) return Object.keys(lib.items)
-        return db.rows.filter(r => (group < 0 || r.group === group)
-          && (!fits || (r.quants.some(q => !reason(r,q))))
-          && (needle === scope.toLowerCase() || (r.repo+" "+(r.title||"")+" "+r.task+" "+r.license).toLowerCase().includes(needle)))
+    function setJobs(items) {
+        const finished=activeJobs.some(a=>items.some(i=>i.id===a.id &&
+                      ["complete","cancelled","error"].includes(i.state)))
+        jobs=items
+        if (finished) {rescan();load(scope,false,"cache")}
     }
-    readonly property var results: {
-        if (libraryMode || !db.picks || search.text.trim().toLowerCase()!==scope.toLowerCase()) return filteredRows
-        let result = []
+    function ingest(data) {
+        if (data.error) { notify(data.error,true); return }
+        board=data; hw=data.hw; lib=data.lib; models=data.models; sensors=hw.sensors
+        jobs=data.downloads
+        if (!started || refreshOnOpen) {
+            started=true;refreshOnOpen=false
+            load(scope,false)
+        }
+        if (!updateChecked && online && data.prefs.autoUpdates && !busy &&
+            Date.now()/1000-(data.updates.at||0)>86400) {updateChecked=true;act(["updates"])}
+    }
+    onPageChanged:{expanded=null; alert=null; if (opened) card.forceActiveFocus()}
+    readonly property var filteredRows:{
+        let needle=search.text.trim().toLowerCase()
+        return db.rows.filter(r=>(group<0 || r.group===group) && (!fits||r.quants.some(q=>!q.blocked))
+            && (goal!=="downloaded" || r.quants.some(q=>hasWeights(q)))
+            && (needle===scope.toLowerCase() || (r.repo+" "+(r.title||"")+" "+r.task+" "+r.license).toLowerCase().includes(needle)))
+    }
+    readonly property var results:{
+        if (!db.picks || goal==="downloaded" || search.text.trim().toLowerCase()!==scope.toLowerCase()) return filteredRows
+        let result=[]
         for (let i=0;i<groups.length;i++) {
             if (group>=0 && i!==group) continue
             const members=filteredRows.filter(row=>row.group===i)
-            if (scope && !members.length && group<0) continue
+            if (!members.length && group<0) continue
             result.push({group:i,card:true,pick:db.picks[i]})
             result.push(...members)
         }
         return result
     }
+
     Process {
-        id: catalog
-        stdout: SplitParser {
-            onRead: line => {
-                let data = JSON.parse(line)
-                if (data.hardware) {
-                    root.hw = data.hardware
-                    root.progress = "Reading catalog…"
-                } else if (data.rows) {
-                    root.db = data
-                    root.progress = data.stale && !data.retained ? "Refreshing…" : data.partial ? "Some metadata unavailable · refresh to retry" : ""
-                } else root.progress = data.progress
+        id:dashboard
+        command:root.helper.concat(["dashboard"])
+        stdout:SplitParser { onRead: line=>root.ingest(JSON.parse(line)) }
+        onExited:code=>{
+            if(code) root.notify(root.t("Scan failed · retry"),true)
+            if (root.pendingScan) { root.pendingScan=false;Qt.callLater(root.rescan) }
+        }
+    }
+    Process {
+        id:catalog
+        stdout:SplitParser {
+            onRead:line=>{
+                const data=JSON.parse(line)
+                if (data.rows) {
+                    root.db=data
+                    root.progress=data.stale && !data.retained && root.online ? root.t("Cached results") :
+                              data.partial ? root.t("Some metadata unavailable") : ""
+                } else root.progress=data.error||data.progress||""
             }
         }
-        onExited: code => {
-            if (code) root.progress = "Catalog unavailable"
+        onExited:code=>{
+            if (code) root.progress=root.t("Catalog unavailable")
             if (root.pending) {
-                let next = root.pending
-                root.pending = null
-                Qt.callLater(() => { if (root.opened) root.load(next.query,next.refresh,next.background) })
+                const next=root.pending;root.pending=null
+                Qt.callLater(()=>root.load(next.query,next.refresh,next.mode))
             }
         }
     }
     Process {
-        id:scan
-        command:root.helper.concat(["scan"])
-        stdout:SplitParser { onRead: line => root.hw=JSON.parse(line) }
-    }
-    Process {
-        id: library
-        command: root.helper.concat(["library"])
-        stdout: SplitParser {
-            onRead: line => {
-                let wasBusy = root.lib.busy
-                root.lib = JSON.parse(line)
-                if (wasBusy && !root.lib.busy) { scan.running=true; root.load(root.scope,false,true) }
+        id:controller
+        property string operation:""
+        stdout:SplitParser {
+            onRead:line=>{
+                const data=JSON.parse(line)
+                root.notify(data.error||data.message||data.progress||"",!!data.error)
+                if (data.error && controller.operation==="verify") root.rescan()
+                if (data.error || data.progress) return
+                if (["download","upgrade","repair","npu"].includes(controller.operation)) root.page=5
+                if (["download","upgrade","repair","npu","control"].includes(controller.operation)) {
+                    queue.running=true
+                    afterJob.restart()
+                } else {
+                    if (controller.operation==="preference" && controller.command.includes("online")) {
+                        root.pending=null
+                        if (catalog.running) catalog.running=false
+                        root.refreshOnOpen=true
+                    }
+                    root.rescan()
+                    if (["remove","restore","purge","clear_part","verify"].includes(controller.operation)) root.load(root.scope,false,"cache")
+                }
             }
         }
+        onExited:code=>{if(code) root.notify(root.t("Operation failed · check Hardware"),true)}
     }
-    Timer {
-        id: poll
-        interval: 1400
-        repeat: true
-        running: root.opened && !!root.lib.busy
-        onTriggered: {
-            library.running = true
-        }
+    Process {
+        id:queue
+        command:root.helper.concat(["queue"])
+        stdout:SplitParser { onRead:line=>{
+            const data=JSON.parse(line)
+            if (data.downloads) root.setJobs(data.downloads)
+        }}
     }
+    Process {
+        id:library
+        command:root.helper.concat(["library"])
+        stdout:SplitParser { onRead:line=>{
+            let data=JSON.parse(line)
+            if (data.error) {root.notify(data.error,true);return}
+            root.lib=data
+            if (!data.busy && !data.stopping) {
+                root.serverPending=false;root.stopPending=false
+                root.notify(data.message||"",!!data.message?.startsWith("Failed"))
+                root.rescan()
+            }
+        }}
+    }
+    Process {
+        id:sample
+        command:root.helper.concat(["sensors"])
+        stdout:SplitParser {onRead:line=>{
+            const data=JSON.parse(line)
+            if (data.error) return
+            const prev=root.hw.sensors||{}
+            root.sensors=data
+            const changed=["hot","low","unplugged","throttle"].some(k=>prev[k]!==data[k])
+            if ((changed || Math.abs((prev.available||0)-data.available)>root.gib) &&
+                !dashboard.running && !root.testing && !root.benchmarking) root.rescan()
+        }}
+    }
+    Timer { id:expiry;interval:9500;onTriggered:root.message="" }
+    Timer { id:serverDelay;interval:800;onTriggered:library.running=true }
+    Timer { id:afterJob;interval:1800;onTriggered:{queue.running=true;root.rescan()} }
+    Timer { interval:1200;running:root.opened && !!root.activeJobs.length;repeat:true;onTriggered:queue.running=true }
+    Timer { interval:1700;running:root.opened && (!!root.lib.busy || root.serverPending || root.stopPending);repeat:true;onTriggered:library.running=true }
+    Timer { interval:root.page===4?3500:20000;running:root.opened && root.started;repeat:true;onTriggered:sample.running=true }
+
+    component Label: Ink {textFormat: Text.PlainText}
+    component Action: Tap {}
     component Cell: Loader {
         required property var modelData
         required property int index
-        property var row: modelData
-        property bool heading: index===0 || root.results[index-1]?.group !== row.group
-    }
-    component Label: Text {
-        textFormat: Text.PlainText
-        color: root.fg
-        font.family: root.theme.font
-        font.pixelSize: root.s(12)
-        elide: Text.ElideRight
-        verticalAlignment: Text.AlignVCenter
-    }
-    component Action: Rectangle {
-        id: control
-        property alias text: caption.text
-        property bool active: false
-        signal clicked()
-        implicitHeight: root.s(27)
-        implicitWidth: caption.implicitWidth + root.s(18)
-        radius: root.s(4)
-        color: touch.containsMouse && enabled ? root.track : active ? Qt.tint(root.bg, Qt.rgba(root.accent.r,root.accent.g,root.accent.b,0.32)) : "transparent"
-        border.width: active || activeFocus ? 1 : 0
-        border.color: root.accent
-        opacity: enabled ? 1 : 0.45
-        activeFocusOnTab: true
-        Keys.onReturnPressed: clicked()
-        Keys.onSpacePressed: clicked()
-        Label { id: caption; anchors.centerIn: parent; font.bold: control.active }
-        MouseArea {
-            id: touch
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: control.clicked()
-        }
-    }
-    component Meter: Rectangle {
-        property real fraction
-        implicitHeight: root.s(4)
-        color: root.track
-        radius: height/2
-        Rectangle {
-            height: parent.height
-            width: parent.width * Math.max(0,Math.min(1,parent.fraction))
-            radius: parent.radius
-            color: parent.fraction > 1 ? root.warn : root.accent
-        }
+        property var row:modelData
+        property bool heading:index===0 || root.results[index-1]?.group!==row.group
     }
     Ui.OverlayWindow {
-        id: win
-        shown: root.opened
-        exclusionMode: ExclusionMode.Normal
-        WlrLayershell.namespace: "io.github.xxtj1xx.model-scout"
-        MouseArea { anchors.fill: parent; onClicked: root.dismiss() }
+        id:win
+        shown:root.opened
+        exclusionMode:ExclusionMode.Normal
+        WlrLayershell.namespace:"io.github.xxtj1xx.model-scout"
+        MouseArea {anchors.fill:parent;onClicked:root.dismiss()}
         Rectangle {
-            id: card
-            width: Math.min(parent.width-20,root.s(672))
-            height: Math.min(parent.height-root.s(64),root.s(790))
-            anchors.centerIn: parent
-            color: root.bg
-            border.color: root.accent
-            border.width: 2
-            focus: true
-            Keys.onEscapePressed: { if (root.expanded) root.expanded=null; else root.dismiss() }
-            MouseArea { anchors.fill: parent }
+            id:card
+            width:Math.min(parent.width-root.s(24),root.s(1012))
+            height:Math.min(parent.height-root.s(50),root.s(786))
+            anchors.centerIn:parent
+            color:root.bg
+            border.width:1
+            border.color:Qt.tint(root.bg,Qt.rgba(root.accent.r,root.accent.g,root.accent.b,.64))
+            radius:root.s(14)
+            clip:true
+            focus:true
+            Keys.onEscapePressed:{
+                if(root.alert) root.alert=null
+                else if(root.expanded) root.expanded=null
+                else root.dismiss()
+            }
+            Keys.onPressed:event=>{
+                if (!root.alert && event.modifiers&Qt.ControlModifier && event.key>=Qt.Key_1 && event.key<=Qt.Key_6) {
+                    root.page=event.key-Qt.Key_1;event.accepted=true
+                }
+            }
+            MouseArea {anchors.fill:parent}
             ColumnLayout {
-                anchors.fill: parent
-                anchors.margins: root.s(20)
-                spacing: root.s(9)
+                anchors.fill:parent
+                anchors.margins:root.s(root.shortView?14:22)
+                spacing:root.s(root.shortView?9:13)
+                enabled:!root.alert && !root.expanded
                 RowLayout {
-                    Label { text: "󱚣  Model Scout"; font.pixelSize: root.s(19); font.bold: true }
-                    Label {
-                        Layout.fillWidth: true
-                        horizontalAlignment: Text.AlignRight
-                        text: root.db.time ? (root.db.stale ? "STALE" : root.db.partial ? "Partial cache" : "Cached") + " · " + Qt.formatDateTime(new Date(root.db.time*1000),"MMM d, hh:mm") : "Hugging Face"
-                        color: root.db.stale ? root.warn : root.muted
+                    spacing:root.s(9)
+                    Ink {text:"󰭎";size:24;color:root.accent}
+                    Ink {text:"Model Scout";size:19;font.bold:true}
+                    Ink {text:"3.0";size:11;color:root.muted;visible:!root.narrow}
+                    Item {Layout.fillWidth:true}
+                    Ink {visible:!root.online;color:root.warn;text:root.t("Offline")}
+                    Ink {
+                        visible:root.started && !root.narrow
+                        color:root.muted
+                        text:root.amount(root.sensors.available)+" "+root.t("free RAM")
                     }
-                    Action { text:"↻ Refresh"; enabled: !catalog.running; onClicked: { library.running=true; root.load(root.scope,true,true) } }
-                    Action { text:"✕"; onClicked: root.dismiss() }
-                }
-                RowLayout {
-                    Label {
-                        Layout.fillWidth:true
-                        text: root.hw.total ? root.gb(root.hw.free)+" GiB free / "+root.gb(root.hw.total)+" GiB RAM" : "Scanning memory…"
-                        font.bold:true
+                    Tap {
+                        text:(root.activeJobs.length?"↓ "+root.activeJobs.length+" ":"↓ ")+root.t("Downloads")
+                        active:root.page===5
+                        onClicked:root.page=5
                     }
-                    Label { text: root.hw.total ? "Desktop reserve 4 GiB · budget "+root.gb(root.hw.total-4*root.gib)+" GiB" : ""; color:root.muted }
-                }
-                Meter { Layout.fillWidth:true; fraction: root.hw.total ? root.hw.free/root.hw.total : 0 }
-                RowLayout {
-                    Label { Layout.fillWidth:true; text:root.hw.gpu ? root.hw.gpu+(root.hw.gpuRam?" · "+(root.hw.gpuFree===null?"?":root.gb(root.hw.gpuFree))+"/"+root.gb(root.hw.gpuRam)+" GiB "+(root.hw.unified?"shared":"VRAM"):"") : "" }
-                    Label { text:root.hw.backend || "Probing runtimes…"; font.bold:true }
-                }
-                RowLayout {
-                    Label { Layout.fillWidth:true; text:root.hw.local?.device.name || "Detecting NPU…"; color:root.muted }
-                    Action {
-                        text:root.npu && !root.libraryMode?"☑ NPU":"☐ NPU"
-                        active:root.npu && !root.libraryMode
-                        onClicked:{root.npu=root.libraryMode || !root.npu; root.group=-1; root.libraryMode=false; root.expanded=null}
+                    Tap {
+                        text:dashboard.running?root.t("Scanning…"):root.t("Rescan")
+                        enabled:!dashboard.running
+                        onClicked:root.rescan()
                     }
-                    Action { text:"Library"; active:root.libraryMode; onClicked:{library.running=true; root.libraryMode=!root.libraryMode} }
+                    Tap {text:"✕";subtle:true;Accessible.name:root.t("Close");onClicked:root.dismiss()}
                 }
                 RowLayout {
-                    visible:!root.localMode && !root.libraryMode
-                    spacing: root.s(6)
-                    Rectangle {
-                        Layout.fillWidth:true
-                        implicitHeight:root.s(32)
-                        color:root.track
-                        radius:root.s(4)
-                        TextInput {
-                            id: search
-                            anchors.fill:parent
-                            anchors.leftMargin:root.s(10)
-                            anchors.rightMargin:root.s(10)
-                            verticalAlignment:Text.AlignVCenter
-                            color:root.fg
-                            clip:true
-                            font.family:root.theme.font
-                            font.pixelSize:root.s(12)
-                            maximumLength:100
-                            selectByMouse:true
-                            onAccepted: root.load(text.trim(),false)
-                            onTextEdited: {
-                                root.libraryMode=false
-                                if (!text.trim() && (root.scope || root.pending)) root.load("",false)
-                            }
-                            Label { anchors.fill:parent; visible:!search.text; text:"Filter · Enter searches Hugging Face"; color:root.muted }
-                        }
-                    }
-                    Action { text: "Search HF"; enabled: !catalog.running; onClicked:root.load(search.text.trim(),false) }
-                    Action { text:(root.fits?"☑":"☐")+" Fits my machine"; active:root.fits; onClicked:{root.fits=!root.fits;root.libraryMode=false} }
-                }
-                RowLayout {
-                    visible: !root.libraryMode && !root.npu
-                    spacing:root.s(2)
+                    spacing:root.s(3)
                     Repeater {
-                        model:["All","Text / Code","Vision","Image","Music / Audio","Speech"]
-                        Action {
+                        model:root.tabs
+                        Tap {
+                            id:nav
                             required property int index
                             required property string modelData
                             Layout.fillWidth:true
-                            text:modelData
-                            active:root.group===index-1
-                            onClicked:root.group=index-1
+                            text:modelData+(index===1 && root.models.length?"  "+root.models.length:"")
+                            active:root.page===index
+                            subtle:true
+                            compact:root.narrow
+                            onClicked:root.page=index
                         }
                     }
                 }
-                Label {
-                    Layout.fillWidth:true
-                    visible:!!text
-                    color:root.muted
-                    text:(root.lib.busy && root.lib.message) || (!root.localMode && root.progress) || root.lib.message || (root.scope ? "HF · "+root.scope+"   /   Clear and press Enter for popular models" : "")
-                    wrapMode:Text.WrapAnywhere
-                    maximumLineCount:2
-                }
-                ColumnLayout {
-                    visible:root.localMode
+                Rectangle { Layout.fillWidth:true; implicitHeight:1; color:root.track }
+                StackLayout {
+                    id:pages
                     Layout.fillWidth:true
                     Layout.fillHeight:true
-                    spacing:root.s(8)
-                    Label {
-                        Layout.fillWidth:true
-                        font.bold:true
-                        text:root.npu ? "OpenVINO · NPU text generation" : "Local speech · CPU"
-                    }
-                    Label {
-                        Layout.fillWidth:true
-                        text:root.npu ? (!root.hw.local?.device.ready ? "NPU unavailable · check OpenVINO GenAI and device access" :
-                            "Ranked by available RAM, existing downloads and model size") :
-                            "Generate a WAV in Music or transcribe a local audio file."
-                        color:root.muted
-                    }
-                    Repeater {
-                        model:root.localOptions
+                    Layout.minimumHeight:0
+                    currentIndex:root.page
+                    clip:true
+                    ColumnLayout {
+                        id:discover
+                        spacing:root.s(10)
+                        Layout.minimumHeight:0
                         RowLayout {
-                            id: localChoice
-                            required property var modelData
-                            required property int index
-                            Layout.fillWidth:true
-                            ColumnLayout {
-                                Layout.fillWidth:true
-                                Label {
-                                    Layout.fillWidth:true
-                                    text:(root.npu && localChoice.index===0 && localChoice.modelData.fits && root.hw.local?.device.ready ? "#1  " : "")+localChoice.modelData.title
-                                    font.bold:true
-                                }
-                                Label {
-                                    Layout.fillWidth:true
-                                    color:localChoice.modelData.fits ? root.muted : root.warn
-                                    text:(localChoice.modelData.local ? "Downloaded ✓" : "Download")+(localChoice.modelData.ram ?
-                                        "  ·  "+root.amount(localChoice.modelData.size)+"  ·  "+localChoice.modelData.ram+" GiB RAM"+(localChoice.modelData.fits?"":" · free memory first") : "")
-                                }
+                            spacing:root.s(6)
+                            Ink {text:root.t("Optimize for");visible:!root.narrow;color:root.muted}
+                            Selector {
+                                Layout.preferredWidth:root.s(196)
+                                model:root.goalLabels
+                                currentIndex:root.goals.indexOf(root.goal)
+                                onActivated:index=>root.selectGoal(root.goals[index])
                             }
-                            Action {
-                                text:localChoice.modelData.local ? (root.currentLocal?.key===localChoice.modelData.key ? "Selected" : "Use") : "Install ↓"
-                                active:root.currentLocal?.key===localChoice.modelData.key
-                                enabled:!inference.running && !root.lib.busy && (!root.npu || !!root.hw.local?.device.ready)
-                                onClicked:{
-                                    if (localChoice.modelData.local) root.localKey=localChoice.modelData.key
-                                    else root.act(["npu-install",localChoice.modelData.key])
+                            Item {Layout.fillWidth:true}
+                            Repeater {
+                                model:root.devices
+                                Tap {
+                                    required property string modelData
+                                    text:modelData
+                                    active:root.device===modelData
+                                    onClicked:root.selectDevice(modelData)
                                 }
                             }
                         }
-                    }
-                    Label {
-                        Layout.fillWidth:true
-                        text:root.currentLocal ? root.currentLocal.title : "Select or install a model"
-                        font.bold:true
-                    }
-                    RowLayout {
-                        Layout.fillWidth:true
                         Rectangle {
                             Layout.fillWidth:true
-                            implicitHeight:root.s(34)
-                            radius:root.s(4)
-                            color:root.track
-                            TextInput {
-                                id: prompt
+                            implicitHeight:root.s(root.shortView?74:90)
+                            color:root.highlight
+                            radius:root.s(9)
+                            RowLayout {
                                 anchors.fill:parent
-                                anchors.margins:root.s(7)
-                                font.family:root.theme.font
-                                font.pixelSize:root.s(12)
-                                color:root.fg
-                                clip:true
-                                maximumLength:3000
-                                selectByMouse:true
-                                onAccepted:if (submit.enabled) submit.clicked()
-                                Label {
-                                    visible:!prompt.text
-                                    anchors.fill:parent
-                                    color:root.muted
-                                    text:root.npu?"Ask a question…":root.currentLocal?.key==="whisper"?"Local audio path…":"Enter text to speak…"
+                                anchors.margins:root.s(14)
+                                ColumnLayout {
+                                    spacing:root.s(3)
+                                    Layout.fillWidth:true
+                                    Ink {
+                                        color:root.accent
+                                        text:root.t("LOCAL PICK")+(root.suggestion?"   /   "+root.suggestion.device:"")
+                                        font.bold:true;size:10;font.letterSpacing:1.2
+                                    }
+                                    Ink {
+                                        Layout.fillWidth:true
+                                        text:root.chosen ? root.chosen.title+"  "+root.chosen.quant :
+                                            !root.started ? root.t("Scanning your machine…") :
+                                            root.goal==="fastest" ? root.t("Benchmark a model to measure speed") : root.t("No local match for this selection")
+                                        elide:Text.ElideMiddle;size:root.shortView?14:17;font.bold:true
+                                    }
+                                    Ink {
+                                        Layout.fillWidth:true
+                                        color:root.muted;size:11
+                                        text:root.suggestion ? root.suggestion.why+"  ·  "+root.amount(root.suggestion.host)+" RAM" :
+                                             root.device==="NPU" ? root.hw.local?.device.name || "" : root.t("Try Auto or browse available downloads below.")
+                                    }
+                                }
+                                Tap {
+                                    visible:!!root.chosen || root.goal==="fastest"
+                                    solid:true
+                                    text:!root.chosen ? root.t("Benchmarks") : ["image","music"].includes(root.chosen.kind)?root.t("Library"):root.t("Try model")+"  →"
+                                    onClicked:{
+                                        if (!root.chosen) root.page=3
+                                        else root.useModel(root.chosen.key,root.suggestion.device,root.goal)
+                                    }
                                 }
                             }
                         }
-                        Action {
-                            id:submit
-                            text:inference.running?"Running…":root.npu?"Ask NPU":root.currentLocal?.key==="whisper"?"Transcribe":"Save WAV"
-                            enabled:!!root.currentLocal?.fits && (!root.npu || !!root.hw.local?.device.ready)
-                                && !!prompt.text.trim() && !inference.running && !root.lib.busy
-                            active:true
-                            onClicked:{
-                                response.text=""
-                                inference.command=root.helper.concat(["infer",root.currentLocal.key])
-                                inference.payload=prompt.text
-                                inference.stdinEnabled=true
-                                inference.running=true
-                            }
-                        }
-                    }
-                    Controls.ScrollView {
-                        Layout.fillWidth:true
-                        Layout.fillHeight:true
-                        clip:true
-                        Controls.TextArea {
-                            id:response
-                            readOnly:true
-                            selectByMouse:true
-                            wrapMode:TextEdit.Wrap
-                            textFormat:TextEdit.PlainText
-                            color:root.fg
-                            font.family:root.theme.font
-                            font.pixelSize:root.s(13)
-                            background:Rectangle { color:root.track; radius:root.s(4) }
-                            placeholderText:inference.running?"Running locally · first compilation may take a few minutes…":"Local output"
-                            placeholderTextColor:root.muted
-                        }
-                    }
-                }
-                ColumnLayout {
-                    visible:root.libraryMode
-                    Layout.fillWidth:true
-                    Repeater {
-                        model: root.libraryMode ? (root.hw.local?.models || []).filter(m=>m.local).concat(root.hw.local?.speech || []) : []
+
                         RowLayout {
-                            id:localRow
-                            required property var modelData
+                            visible:root.device!=="NPU"
+                            spacing:root.s(7)
+                            Field {
+                                id:search
+                                Layout.fillWidth:true
+                                maximumLength:100
+                                placeholderText:root.online?root.t("Filter models or press Enter to search Hugging Face"):root.t("Filter cached models")
+                                onAccepted:root.load(text.trim())
+                                onTextEdited:if (!text.trim() && (root.scope||root.pending)) root.load("")
+                            }
+                            Tap {text:root.t("Search HF");visible:root.online;enabled:!catalog.running;onClicked:root.load(search.text.trim())}
+                            Tap {text:(root.fits?"☑":"☐")+" "+root.t("Fits my machine");active:root.fits;onClicked:root.fits=!root.fits}
+                            Tap {text:"↻";enabled:!catalog.running;Accessible.name:root.t("Refresh catalog");onClicked:root.load(root.scope,true)}
+                        }
+                        RowLayout {
+                            visible:root.device!=="NPU"
+                            spacing:root.s(3)
+                            Repeater {
+                                model:[root.t("All")].concat(root.groups)
+                                Tap {
+                                    required property int index
+                                    required property string modelData
+                                    text:modelData;active:root.group===index-1;subtle:true;compact:true
+                                    onClicked:root.group=index-1
+                                }
+                            }
+                            Item {Layout.fillWidth:true}
+                            Ink {
+                                visible:!root.narrow
+                                text:root.filteredRows.length+" "+root.t("results")+(root.db.time?"  ·  "+root.date(root.db.time):"")
+                                color:root.muted;size:11
+                            }
+                        }
+                        Flickable {
+                            id:localList
                             Layout.fillWidth:true
-                            Label { Layout.fillWidth:true; text:localRow.modelData.title+(localRow.modelData.ram?" · NPU":" · CPU")+" · Downloaded ✓" }
-                            Action {
-                                text:"Use"
-                                onClicked:{
-                                    root.npu=!!localRow.modelData.ram
-                                    root.group=root.npu?-1:4
-                                    root.localKey=localRow.modelData.key
-                                    root.libraryMode=false
+                            Layout.fillHeight:root.device==="NPU"
+                            Layout.minimumHeight:0
+                            Layout.preferredHeight:root.device==="NPU"?1:Math.min(root.s(root.shortView?150:245),localBody.implicitHeight)
+                            visible:root.device==="NPU" || (root.group===4 && !!root.localSpeech.length)
+                            clip:true
+                            boundsBehavior:Flickable.StopAtBounds
+                            contentHeight:localBody.implicitHeight
+                            Controls.ScrollBar.vertical:Controls.ScrollBar {}
+                            ColumnLayout {
+                                id:localBody
+                                width:localList.width-root.s(11)
+                                spacing:root.s(9)
+                                Ink {text:root.device==="NPU"?root.hw.local?.device.name||root.t("Checking NPU…"):root.t("Local speech");color:root.muted}
+                                Repeater {
+                                    model:root.device==="NPU"?root.hw.local?.models||[]:root.group===4?root.localSpeech:[]
+                                    Rectangle {
+                                        id:localRow
+                                        required property var modelData
+                                        required property int index
+                                        Layout.fillWidth:true
+                                        implicitHeight:root.s(63)
+                                        radius:root.s(7);color:root.surface
+                                        RowLayout {
+                                            anchors.fill:parent;anchors.margins:root.s(13)
+                                            ColumnLayout {
+                                                Layout.fillWidth:true
+                                                Ink {
+                                                    Layout.fillWidth:true;font.bold:true;size:13
+                                                    text:localRow.modelData.title+(localRow.modelData.kind==="transcribe" ? " · "+root.t("Transcribe on NPU") : "")
+                                                }
+                                                Ink {
+                                                    Layout.fillWidth:true
+                                                    text:(localRow.modelData.issue || (localRow.modelData.local ? root.t("Downloaded ✓") : root.t("OpenVINO bundle")))+
+                                                        (localRow.modelData.ram?"  ·  "+root.amount(localRow.modelData.size)+"  ·  "+localRow.modelData.ram+" GiB RAM":"")+
+                                                        (localRow.modelData.ready===false?"  ·  "+root.t("Runtime unavailable"):
+                                                         !localRow.modelData.fits?"  ·  "+root.t("Free memory first"):"")
+                                                    color:localRow.modelData.fits?root.muted:root.warn;size:11
+                                                }
+                                            }
+                                            Tap {
+                                                text:localRow.modelData.issue?root.t("Library"):localRow.modelData.local?root.t("Use"):root.t("Download")+" ↓"
+                                                enabled:!root.busy && (!!localRow.modelData.issue ||
+                                                    ((localRow.modelData.local || root.online) && localRow.modelData.ready!==false &&
+                                                     (root.device!=="NPU" || !!root.hw.local?.device.ready)))
+                                                onClicked:{
+                                                    let m=localRow.modelData
+                                                    if (m.issue) root.showLibrary("npu-"+m.key)
+                                                    else if (!m.local) root.act(["npu",m.key])
+                                                    else if (m.ram) root.useModel("npu-"+m.key,"NPU",m.kind==="transcribe"?"transcribe":"balanced")
+                                                    else root.useModel(m.key,"CPU",m.key==="kokoro"?"speech":"transcribe")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Ink {
+                                    visible:root.device==="NPU"
+                                    Layout.fillWidth:true
+                                    text:root.t("Ask NPU runs locally. The first prompt may take a few minutes to compile.")
+                                    color:root.muted;wrapMode:Text.WordWrap
                                 }
                             }
                         }
+                        ListView {
+                            id:list
+                            visible:root.device!=="NPU"
+                            Layout.fillWidth:true;Layout.fillHeight:true;Layout.minimumHeight:0
+                            boundsBehavior:Flickable.StopAtBounds
+                            clip:true
+                            model:visible?root.results:[]
+                            Controls.ScrollBar.vertical:Controls.ScrollBar {}
+                            onModelChanged:positionViewAtBeginning()
+                            delegate:Cell {
+                                width:list.width-root.s(11)
+                                sourceComponent:modelData.card?recommendation:entry
+                            }
+                            Ink {
+                                anchors.centerIn:parent;visible:!list.count
+                                color:root.muted
+                                text:catalog.running?root.t("Reading catalog…"):root.t("No matches · try another search or filter")
+                            }
+                        }
                     }
+                    LibraryView {id:collection;host:root;Layout.minimumHeight:0}
+                    PlaygroundView {id:play;host:root;Layout.minimumHeight:0}
+                    BenchView {id:bench;host:root;Layout.minimumHeight:0}
+                    HardwareView {id:hardwareView;host:root;Layout.minimumHeight:0}
+                    DownloadsView {id:downloadsView;host:root;Layout.minimumHeight:0}
                 }
-                ListView {
-                    id: list
-                    visible:!root.localMode
+                Rectangle {Layout.fillWidth:true;implicitHeight:1;color:root.track}
+                RowLayout {
                     Layout.fillWidth:true
-                    Layout.fillHeight:true
-                    clip:true
-                    boundsBehavior:Flickable.StopAtBounds
-                    model:root.localMode ? [] : root.results
-                    Controls.ScrollBar.vertical: Controls.ScrollBar {}
-                    onModelChanged: positionViewAtBeginning()
-                    delegate: Cell {
-                        id: cell
-                        width:list.width-root.s(10)
-                        sourceComponent: typeof modelData === "string" ? installed : modelData.card ? recommendation : entry
+                    Ink {
+                        Layout.fillWidth:true
+                        size:11
+                        color:root.message && root.failure ? root.warn:root.muted
+                        text:root.message || ((root.serverPending || root.stopPending) && root.lib.message) ||
+                            (root.page===0 && root.progress) || (root.activeJobs.length?root.activeJobs[0].message+" · "+root.activeJobs[0].title:"") ||
+                            (root.board.updates?.rows.length?root.board.updates.rows.length+" "+root.t("updates to review in Library"):"") ||
+                            root.t("Ctrl 1–6  ·  Switch tabs     Esc  ·  Close")
                     }
-                    Label {
-                        anchors.centerIn:parent
-                        visible:!list.count
-                        text:root.libraryMode?"No installed GPU servers":catalog.running?"Loading catalog…":root.group>=0 && !root.available(root.group)?"No runtime for this GPU yet · clear Fits to browse":root.progress.includes("unreachable")?"Offline · no matching cached results":"No matches · try Search HF or clear filters"
-                        color:root.muted
+                    Ink {
+                        size:11
+                        text:(root.sensors.cpuTemp?root.sensors.cpuTemp+" °C  ·  ":"")+
+                            (root.sensors.battery!=null?root.sensors.battery+"%  ·  ":"")+(root.hw.backend||"")
+                        color:root.sensors.hot || root.sensors.low?root.warn:root.muted
                     }
-                }
-                Label {
-                    Layout.fillWidth:true
-                    visible:!root.localMode
-                    text:root.libraryMode ? "Local endpoints · Start before selecting a model in pi" :
-                          !root.hw.runtimes?.length ? "Browse only · memory estimates only · no usable GPU runtime" : root.filteredRows.length+" results  ·  32K KV for chat & vision  ·  Media estimates use recipe peaks"
-                    color:root.muted
-                    font.pixelSize:root.s(11)
                 }
             }
             Rectangle {
                 visible:!!root.expanded
-                MouseArea { anchors.fill:parent }
-                anchors.fill:parent
-                anchors.margins:2
-                color:root.bg
+                anchors.fill:parent;anchors.margins:root.s(3);color:root.bg;radius:root.s(11)
+                MouseArea {anchors.fill:parent}
                 ColumnLayout {
-                    anchors.fill:parent
-                    anchors.margins:root.s(20)
+                    anchors.fill:parent;anchors.margins:root.s(22);spacing:root.s(12)
                     RowLayout {
-                        Label { Layout.fillWidth:true; font.bold:true; text:root.expanded?.repo || "" }
-                        Action { text:"Back  Esc"; onClicked:root.expanded=null }
+                        Ink {Layout.fillWidth:true;text:root.expanded?.title || root.expanded?.repo || "";font.bold:true;size:16;elide:Text.ElideMiddle}
+                        Tap {text:root.t("Back")+"  Esc";onClicked:root.expanded=null}
                     }
-                    Label { text:root.expanded?.recipe ? root.expanded.title+" · complete pipeline" : "Select a quant · local files are reused"; color:root.muted }
+                    Ink {text:root.t("Select a variant. Existing files are reused and verified.");color:root.muted}
                     ListView {
-                        Layout.fillWidth:true
-                        Layout.fillHeight:true
-                        clip:true
-                        model:root.expanded?.quants || []
-                        Controls.ScrollBar.vertical: Controls.ScrollBar {}
-                        delegate: Rectangle {
-                            id: option
+                        Layout.fillWidth:true;Layout.fillHeight:true;clip:true
+                        model:root.expanded?.quants||[]
+                        Controls.ScrollBar.vertical:Controls.ScrollBar {}
+                        delegate:Rectangle {
+                            id:option
                             required property var modelData
                             required property int index
                             width:ListView.view.width-root.s(12)
-                            height:root.s(53+15*(option.modelData.files.length-1))
-                            color:pick.containsMouse ? root.track : "transparent"
+                            height:optionBody.implicitHeight+root.s(24)
+                            radius:root.s(6)
+                            color:pick.containsMouse?root.highlight:"transparent"
                             Column {
-                                anchors.verticalCenter:parent.verticalCenter
-                                width:parent.width
+                                id:optionBody
+                                width:parent.width-root.s(24);spacing:root.s(4);anchors.centerIn:parent
+                                RowLayout {
+                                    width:parent.width
+                                    Ink {
+                                        Layout.fillWidth:true
+                                        text:option.modelData.label+"  ·  "+root.amount(option.modelData.size)
+                                        font.bold:true
+                                    }
+                                    Ink {
+                                        text:root.installedItem(root.expanded?.repo,root.expanded?.sha,option.modelData.files)?root.t("Downloaded ✓"):
+                                            root.hasWeights(option.modelData)?root.t("Weights ✓")+"  ·  "+root.amount(option.modelData.remaining)+" "+root.t("remaining"):
+                                            option.modelData.blocked || root.verdicts[option.modelData.rank]
+                                        color:option.modelData.blocked ? root.warn:root.accent
+                                    }
+                                }
                                 Repeater {
                                     model:option.modelData.files
-                                    Label { required property var modelData; width:option.width; text:modelData[0]+" · "+root.amount(modelData[1]); elide:Text.ElideMiddle }
+                                    Ink {required property var modelData;width:optionBody.width;text:modelData[0]+"  ·  "+root.amount(modelData[1]);elide:Text.ElideMiddle;color:root.muted;size:11}
                                 }
-                                Label {
-                                    color:option.modelData.rank===2 ? root.warn : root.muted
-                                    text:(root.installedItem(root.expanded?.repo,root.expanded?.sha,option.modelData.files)?"Downloaded ✓  ·  ":root.hasWeights(option.modelData)?"Weights ✓  ·  ":"")+root.amount(option.modelData.size)+"  ·  "+option.modelData.files.length+" file(s)  ·  "+root.costs(root.expanded,option.modelData)+"  ·  "+root.verdicts[option.modelData.rank]
-                                }
+                                Ink {text:root.expanded?root.costs(root.expanded,option.modelData):"";color:root.muted}
                             }
                             MouseArea {
-                                id:pick
-                                anchors.fill:parent
-                                hoverEnabled:true
-                                cursorShape:Qt.PointingHandCursor
+                                id:pick;anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor
                                 onClicked:{
                                     let next=Object.assign({},root.choices)
-                                    next[root.expanded.repo]=option.index
-                                    if (root.reason(root.expanded, option.modelData)) root.fits=false
-                                    root.choices=next
-                                    root.expanded=null
+                                    next[root.expanded.repo+"|"+root.expanded.recipe]=option.index
+                                    if (option.modelData.blocked) root.fits=false
+                                    root.choices=next;root.expanded=null
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+            Rectangle {
+                anchors.fill:parent
+                radius:card.radius
+                color:"#88000000"
+                visible:!!root.alert
+                MouseArea {anchors.fill:parent;onClicked:root.alert=null}
+                Rectangle {
+                    anchors.centerIn:parent
+                    width:Math.min(root.s(510),parent.width-root.s(40))
+                    height:confirmBody.implicitHeight+root.s(46)
+                    radius:root.s(12);color:root.bg;border.color:root.track
+                    MouseArea {anchors.fill:parent}
+                    ColumnLayout {
+                        id:confirmBody
+                        width:parent.width-root.s(46)
+                        anchors.centerIn:parent;spacing:root.s(14)
+                        Ink {text:root.alert?.title||"";size:17;font.bold:true;Layout.fillWidth:true;wrapMode:Text.WordWrap}
+                        Ink {text:root.alert?.detail||"";color:root.muted;Layout.fillWidth:true;wrapMode:Text.Wrap}
+                        RowLayout {
+                            Item {Layout.fillWidth:true}
+                            Tap {id:cancelAlert;text:root.t("Back");onClicked:root.alert=null}
+                            Tap {
+                                solid:true;danger:!!root.alert?.danger
+                                text:root.alert?.label||""
+                                onClicked:{const args=root.alert.args;root.alert=null;root.act(args)}
                             }
                         }
                     }
@@ -585,162 +738,133 @@ Item {
             }
         }
     }
+
     Component {
-        id: installed
-        RowLayout {
-            id: localEntry
-            property string uid:(parent as Cell).row
-            property var item:root.lib.items[uid]
-            implicitHeight:root.s(55)
-            Label { Layout.fillWidth:true; text:localEntry.item ? localEntry.item.repo+" · "+localEntry.item.label+" · "+localEntry.item.engine+"\n127.0.0.1:"+localEntry.item.port+"  ·  "+(!localEntry.item.complete?"Missing files · reinstall":localEntry.item.running===null?"Podman status unknown":localEntry.item.running?"running":"stopped") : "" }
-            Action {
-                text:localEntry.item?.running===null?"Retry":localEntry.item?.running?"Stop":"Start"
-                active:true
-                enabled: localEntry.item?.running===null ? !library.running : localEntry.item?.running ? !root.lib.stopping : !root.lib.busy && !!root.hw.runtimes?.includes(localEntry.item?.engine)
-                onClicked: {
-                    if (localEntry.item.running===null) library.running=true
-                    else root.act([localEntry.item.running?"stop":"start",localEntry.uid])
-                }
-            }
-        }
-    }
-    Component {
-        id: recommendation
+        id:recommendation
         Column {
-            id: hero
-            readonly property var dataRow: (parent as Cell).row
-            readonly property var pick: dataRow.pick
-            readonly property bool eligible: pick.rank===0 || pick.rank===1
-            readonly property var installed: root.installedItem(pick.repo,pick.sha,pick.files)
-            spacing:root.s(6)
-            Label {
+            id:hero
+            readonly property var row:(parent as Cell).row
+            readonly property var pick:row.pick||({})
+            readonly property bool eligible:pick.rank===0 || pick.rank===1
+            readonly property var installed:root.installedItem(pick.repo,pick.sha,pick.files)
+            spacing:root.s(7)
+            Ink {
                 width:parent.width
-                height:root.s(25)
-                text:root.groups[hero.dataRow.group].toUpperCase()
-                font.bold:true
-                font.letterSpacing:1.3
-                color:root.muted
+                height:root.s(22)
+                text:root.groups[hero.row.group].toUpperCase()+"   /   "+root.t("CATALOG")
+                color:root.muted;size:10;font.bold:true;font.letterSpacing:1.1
             }
             Rectangle {
                 width:parent.width
-                height:body.implicitHeight+root.s(22)
-                color:Qt.tint(root.bg, Qt.rgba(root.accent.r,root.accent.g,root.accent.b,0.12))
-                border.color:hero.eligible ? root.accent : root.track
-                radius:root.s(5)
-                Column {
+                height:body.implicitHeight+root.s(24)
+                color:root.surface
+                radius:root.s(8)
+                border.color:root.track
+                RowLayout {
                     id:body
                     anchors.centerIn:parent
-                    width:parent.width-root.s(24)
-                    spacing:root.s(5)
-                    RowLayout {
-                        width:parent.width
-                        Label {
-                            Layout.fillWidth:true
-                            font.bold:true
-                            text:"#1 Recommended for your machine"
+                    width:parent.width-root.s(26)
+                    spacing:root.s(13)
+                    ColumnLayout {
+                        spacing:root.s(4)
+                        Layout.fillWidth:true
+                        Ink {
+                            visible:hero.eligible;Layout.fillWidth:true
+                            font.bold:true;elide:Text.ElideMiddle
+                            text:"★  "+(hero.pick.name||"")
                         }
-                        Label {
-                            visible:hero.eligible
-                            color:hero.pick.rank===1?root.warn:root.fg
-                            font.bold:true
-                            text:hero.eligible ? root.verdicts[hero.pick.rank] : ""
+                        Ink {
+                            Layout.fillWidth:true
+                            text:hero.pick.why || hero.pick.empty || root.t("No fitting model")
+                            color:root.muted;size:11
                         }
                     }
-                    RowLayout {
-                        width:parent.width
+                    ColumnLayout {
+                        visible:hero.eligible;spacing:root.s(4)
+                        Ink {text:hero.eligible?hero.pick.label+"  ·  "+root.amount(hero.pick.size):"";size:11}
+                        Ink {text:hero.eligible?root.verdicts[hero.pick.rank]:"";color:hero.pick.rank===1?root.warn:root.accent;size:11}
+                    }
+                    Tap {
                         visible:hero.eligible
-                        Label {
-                            Layout.fillWidth:true
-                            font.bold:true
-                            font.pixelSize:root.s(14)
-                            elide:Text.ElideMiddle
-                            text:(hero.pick.name || "")+(Object.values(root.lib.items).some(i=>i.complete && i.repo===hero.pick.repo) && !hero.installed?" · Other version downloaded":"")
-                        }
-                        Label { text:hero.eligible ? hero.pick.label+" · "+root.amount(hero.pick.size) : "" }
-                        Action {
-                            active:true
-                            text:hero.installed ? (hero.installed.running ? "Running ✓" : "Installed ✓") :
-                                hero.pick.files && root.hasWeights(hero.pick) ? "Add "+root.amount(hero.pick.remaining) : "Install ↓"
-                            visible:hero.eligible
-                            enabled:hero.eligible && (hero.installed || !root.lib.busy)
-                            onClicked: {
-                                if (hero.installed) root.showLibrary()
-                                else root.install(hero.pick,hero.pick.index)
-                            }
-                        }
-                    }
-                    Label {
-                        width:parent.width
-                        text:hero.pick.why || hero.pick.empty || "No fitting model"
-                        color:root.muted
-                        font.pixelSize:root.s(11)
+                        enabled:hero.eligible && (!!hero.installed || (root.online && !root.busy))
+                        text:hero.installed ? (hero.installed.running ? "Running ✓" : "Installed ✓") :
+                            hero.pick.files && root.hasWeights(hero.pick) ? root.t("Add")+" "+root.amount(hero.pick.remaining) : root.t("Download")+" ↓"
+                        active:true
+                        onClicked:root.install(hero.pick,hero.pick.index)
                     }
                 }
             }
-            Item { width:1; height:root.s(6) }
+            Item {width:1;height:root.s(1)}
         }
     }
     Component {
-        id: entry
+        id:entry
         Column {
-            id: line
-            property var info: (parent as Cell).row
-            property int choice:root.selected(info)
-            property var q:info.quants[choice]
-            property real bytes:q.host
-            property int rank:q.rank
-            property string reason:root.reason(info,q)
-            property var installed:root.installedItem(info.repo,info.sha,q.files)
-            spacing:root.s(5)
-            Label {
+            id:line
+            readonly property var info:(parent as Cell).row
+            readonly property int choice:root.selected(info)
+            readonly property var q:info.quants[choice]
+            readonly property var installed:root.installedItem(info.repo,info.sha,q.files)
+            readonly property bool local:root.hasWeights(q)
+            readonly property bool anyLocal:info.quants.some(v=>root.hasWeights(v))
+            spacing:root.s(6)
+            Item {width:1;height:root.s(2)}
+            RowLayout {
                 width:parent.width
-                height:root.s(31)
-                visible:(line.parent as Cell).heading
-                text:root.groups[line.info.group].toUpperCase() + (!root.hw.total?"":!root.available(line.info.group)?"  ·  NO RUNTIME FOR THIS GPU YET":line.info.group===1?"  ·  LLAMA.CPP + MMPROJ":line.info.group>1?"  ·  "+root.engines[line.info.group].toUpperCase()+" BUNDLES":"")
-                font.bold:true
-                font.letterSpacing:1.3
-                color:root.muted
+                Ink {
+                    Layout.fillWidth:true;size:13;font.bold:true;elide:Text.ElideMiddle
+                    text:line.info.title||line.info.repo
+                }
+                Ink {
+                    visible:line.anyLocal
+                    text:line.local?root.t("Downloaded ✓"):root.t("Other variant downloaded")
+                    color:root.accent;size:11
+                }
+                Ink {
+                    text:!root.available(line.info.group)?root.t("Browse only"):root.verdicts[line.q.rank]
+                    size:11;color:line.q.rank===0?root.fg:root.warn
+                }
             }
             RowLayout {
                 width:parent.width
-                Label { Layout.fillWidth:true; text:(line.info.title || line.info.repo)+(line.info.quants.some(q=>root.hasWeights(q))?"  ·  Downloaded ✓":""); font.bold:true; font.pixelSize:root.s(14); elide:Text.ElideMiddle }
-                Label { text:!root.available(line.info.group) ? "BROWSE ONLY" : root.verdicts[line.rank]; color:line.rank===0?root.fg:root.warn; font.bold:true }
-            }
-            Meter { width:parent.width; fraction:root.hw.free?Math.max(line.bytes/root.hw.free,line.q.device/Math.max(1,root.hw.gpuFree||0)):0 }
-            RowLayout {
-                width:parent.width
-                Action {
-                    text:line.q.label.slice(0,17)+(line.q.projector?" + proj":"")+" ▾"
-                    active:true
+                spacing:root.s(9)
+                Tap {
+                    text:line.q.label.slice(0,18)+(line.q.projector?" + proj":"")+" ▾"
+                    compact:true
                     onClicked:root.expanded=line.info
                 }
-                Label {
-                    Layout.fillWidth:true
-                    text:(root.hasWeights(line.q) && !line.installed?"Weights ✓ · ":"")+root.costs(line.info,line.q)
+                Ink {
+                    Layout.fillWidth:true;size:11;color:root.muted
+                    text:root.costs(line.info,line.q)
                 }
-                Label { visible:!!line.reason && !line.installed; text:line.reason; color:root.muted }
-                Action {
-                    visible:!!line.installed || !line.reason
-                    text:line.installed ? (line.installed.running ? "Running ✓" : "Installed ✓") :
-                        root.hasWeights(line.q) ? "Add "+root.amount(line.q.remaining) : "Install ↓"
-                    active:!!line.installed || !line.reason
-                    enabled:!!line.installed || (!line.reason && !root.lib.busy)
-                    onClicked: {
-                        if (line.installed) root.showLibrary()
-                        else root.install(line.info,line.choice)
-                    }
+                Ink {
+                    visible:!!line.q.blocked && !line.installed
+                    text:line.q.blocked || "";color:root.muted;size:11
+                }
+                Tap {
+                    visible:!!line.installed || !line.q.blocked
+                    active:!!line.installed
+                    compact:true
+                    enabled:!!line.installed || (root.online && !root.busy && !line.q.blocked)
+                    text:line.installed ? (line.installed.running?"Running ✓":"Installed ✓"):
+                        line.local?root.t("Add")+" "+root.amount(line.q.remaining):root.t("Download")+" ↓"
+                    onClicked:root.install(line.info,line.choice)
                 }
             }
-            Label {
+            RowLayout {
                 width:parent.width
-                color:root.muted
-                font.pixelSize:root.s(11)
-                text:(line.info.public?"Open":"Restricted")+" · "+line.info.license+"   ↓ "+root.count(line.info.downloads)+"   ♥ "+root.count(line.info.likes)+"   "+line.info.date+"   "+line.info.basis
+                Ink {
+                    Layout.fillWidth:true
+                    text:(line.info.public?root.t("Open"):root.t("Restricted"))+" · "+line.info.license+"   ↓ "+root.count(line.info.downloads)+"   ♥ "+root.count(line.info.likes)+"   "+line.info.date+"   "+line.info.basis
+                    color:root.muted;size:10
+                }
+                Meter {
+                    Layout.preferredWidth:root.s(94);implicitHeight:root.s(3)
+                    fraction:root.hw.free?Math.max(line.q.host/root.hw.free,line.q.device/Math.max(1,root.hw.gpuFree||0)):0
+                }
             }
-            Item { width:1; height:root.s(3) }
-            Rectangle { width:parent.width; height:1; color:root.track }
-            Item { width:1; height:root.s(3) }
+            Item {width:1;height:root.s(1)}
+            Rectangle {width:parent.width;height:1;color:root.track}
         }
     }
 }
-
