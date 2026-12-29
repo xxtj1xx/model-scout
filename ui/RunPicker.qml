@@ -10,6 +10,7 @@ ColumnLayout {
     property string device:"Auto"
     property string goal:"balanced"
     property bool benchmark:false
+    property bool allDevices:false
     property bool autoAllowed:true
     property bool textOnly:false
     readonly property var kinds:benchmark ? ["text","vision","npu"] :
@@ -49,6 +50,8 @@ ColumnLayout {
         Selector {
             Layout.preferredWidth:picker.host.s(88)
             model:picker.choices
+            enabled:!picker.allDevices
+            displayText:picker.allDevices?picker.host.t("All"):currentText
             currentIndex:Math.max(0,picker.choices.indexOf(picker.device))
             onActivated:index=>picker.device=picker.choices[index]
         }

@@ -1,6 +1,5 @@
 pragma ComponentBehavior: Bound
 import qs.Commons as Commons
-import qs.Ui as Ui
 import QtQuick
 import QtQuick.Layouts
 import QtQuick.Controls as Controls
@@ -34,7 +33,57 @@ Item {
     readonly property color highlight:Qt.tint(bg,Qt.rgba(accent.r,accent.g,accent.b,.09))
     readonly property bool narrow:card.width<s(845)
     readonly property bool shortView:card.height<s(660)
-    property int page:0
+    property int page:6
+    property var timeline:[]
+    property bool updateNotice:false
+    readonly property string mode:hw.mode||(cool?"Eco":"Balanced")
+    readonly property var alternate:board.alternatives?.[device]?.[goal]||null
+    function record(reading) {
+        const stamp=reading.at||Math.floor(Date.now()/1000)
+        const entry={at:stamp,cpuTemp:reading.cpuTemp,gpuTemp:reading.gpuTemp,npuTemp:reading.npuTemp,
+                     cpuLoad:reading.cpuLoad,watts:reading.watts}
+        timeline=timeline.filter(r=>r.at<stamp).concat([entry]).slice(-720)
+    }
+    function openChat(key="",target="Auto") {
+        page=7
+        if (!chat.busy) chat.select(key,target)
+    }
+    function openCollectionChat(cid) {
+        page=7
+        if (!chat.busy) { chat.collectionId=cid; chat.focusDraft() }
+    }
+    function manage(key="") {page=9;if (!manager.busy) manager.choose(key)}
+    function openWork(index) {
+        work.open(index)
+        page=11
+    }
+    function resumeReview(task) {
+        work.reviewId=task.id
+        work.projectId=task.project
+        work.open(4)
+        page=11
+        work.getProjects()
+    }
+    function reviewUpdates() {page=1;collection.section=1}
+    function acceptPaths(paths) {
+        if(!paths.length) return
+        if(paths.some(p=>/\.gguf$/i.test(p))) {
+            if(manager.busy || paths.length>2 || !paths.every(p=>/\.gguf$/i.test(p))) {
+                notify(t("Drop the first GGUF shard and an optional projector"),true);return
+            }
+            page=9
+            manager.attach(paths)
+        } else if(!chat.busy) {
+            page=7
+            for (const p of paths) chat.attach(p)
+        } else notify(t("Wait for the current action"),true)
+    }
+    function hint(q) {
+        const parts=[]
+        if (q.contextHint) parts.push(count(q.contextHint)+" "+t("context"))
+        if (q.speedHint) parts.push("≈ "+q.speedHint.tps+" tok/s · "+q.speedHint.device+" · "+q.speedHint.samples+" "+t("local references"))
+        return parts.join("  ·  ")
+    }
     property int group:-1
     property bool fits:false
     property bool started:false
@@ -45,9 +94,26 @@ Item {
     property var models:[]
     property var lib:({items:{}})
     property var db:({rows:[]})
+    property var trending:({rows:[],skipped:[],error:""})
+    readonly property bool trendsLoading:trends.running
     property var jobs:[]
     property var choices:({})
     property var expanded:null
+    property var review:null
+    property var personal:({})
+    readonly property var defaults:board.defaultOptions?.[goal]||[]
+    readonly property string preferred:personal.defaults?.[goal]||""
+    readonly property var defaultModels:defaults.map(k=>modelFor(k)).filter(m=>!!m)
+    readonly property bool missingDefault:!!preferred && !defaults.includes(preferred)
+    function favorite(key) { return !!personal.favorites?.includes(key) }
+    function focusPanel() { card.forceActiveFocus() }
+    function openTemplates(text) { shelf.open(text) }
+    function clearPopups() {
+        alert=null;expanded=null;review=null
+        controller.previewArgs=null
+        if (shelf.visible) shelf.dismiss()
+    }
+    onReviewChanged:if (!review && opened) focusPanel()
     property var pending:null
     property var alert:null
     property string scope:""
@@ -58,15 +124,18 @@ Item {
     property string goal:"balanced"
     property string libraryKey:""
     property bool pendingScan:false
+    property bool pendingRefresh:false
+    readonly property bool cool:!!board.prefs?.coolMode
     property bool updateChecked:false
     property bool serverPending:false
     property bool stopPending:false
     readonly property bool online:board.prefs?.online!==false
-    readonly property bool busy:controller.running
-    readonly property bool testing:play.busy
-    readonly property bool benchmarking:bench.busy
+    readonly property bool busy:controller.running || manager.busy
+    readonly property bool testing:play.busy || chat.busy
+    readonly property bool benchmarking:bench.busy || arena.busy
     readonly property var activeJobs:jobs.filter(j=>["queued","checking","downloading","pausing","cancelling","committing"].includes(j.state))
-    readonly property var tabs:[t("Discover"),t("Library"),t("Playground"),t("Benchmarks"),t("Hardware")]
+    readonly property var tabs:[t("Discover"),t("Library"),t("Playground"),t("Benchmarks"),t("Hardware"),t("Downloads"),t("Home"),t("Chat"),t("Arena"),t("Manage"),t("Studio"),t("Work")]
+    readonly property var navOrder:[6,0,1,7,2,8,10,11,3,4]
     readonly property var groups:[t("Text / Code"),t("Vision"),t("Image"),t("Music"),t("Speech")]
     readonly property var devices:["Auto","CPU","GPU","NPU"]
     readonly property var localSpeech:(hw.local?.speech||[]).concat((hw.local?.models||[]).filter(m=>m.kind==="transcribe" && m.local))
@@ -76,6 +145,7 @@ Item {
     readonly property var verdicts:[t("Fits now"),t("Free memory first"),t("Over budget")]
     readonly property var suggestion:board.picks?.[device]?.[goal] || null
     readonly property var chosen:modelFor(suggestion?.key)
+    readonly property var best:board.best?.[device]?.[goal] || null
     readonly property var localIndex:{
         let index={}
         for (let m of models) {
@@ -95,6 +165,13 @@ Item {
     function count(n) { return Number(n||0).toLocaleString(Qt.locale(),'f',0) }
     function date(n) { return n ? Qt.formatDateTime(new Date(n*1000),"MMM d, hh:mm") : "—" }
     function modelFor(key) { return models.find(m=>m.key===key) || null }
+    function testLine(m) {
+        const r=m?.tested
+        if (!r) return ""
+        if (r.reason) return t("Failed its test")
+        return (r.ok?t("Tested ✓"):t("Weak answers"))+"  ·  "+r.tps.toFixed(1)+" tok/s  ·  "+r.correct+"/"+r.checks
+    }
+    function testAll() {page=3;bench.testAll()}
     function usable(m) { return !!m && m.routes.some(r=>!r.blocked) }
     function routeLabel(m) { return m.routes.map(r=>r.device).join(" / ") || t("Inventory only") }
     function kindLabel(kind) {
@@ -125,16 +202,17 @@ Item {
         if (idx!==undefined && row.quants[idx] && (!fits || !row.quants[idx].blocked)) return idx
         let i=row.quants.findIndex(q=>installedItem(row.repo,row.sha,q.files))
         if (i<0) i=row.quants.findIndex(q=>hasWeights(q) && !q.blocked)
+        if (i<0 && row.recommended!==undefined && !row.quants[row.recommended]?.blocked) i=row.recommended
         if (i<0) i=row.quants.findIndex(q=>/Q4_K_M/i.test(q.label) && !q.blocked && q.rank===0)
         if (i<0) i=row.quants.findIndex(q=>!q.blocked && q.rank===0)
         if (i<0) i=row.quants.findIndex(q=>!q.blocked)
         return Math.max(0,i)
     }
-    function install(row,index) {
+    function install(row,index,key=db.key,target=device) {
         const q=row.quants ? row.quants[index] : row
         const item=installedItem(row.repo,row.sha,q.files)
         if (item) { showLibrary(item.key); return }
-        act(["download",db.key,row.repo,row.sha,String(index),row.recipe,q.fingerprint||"",device])
+        act(["preview","download",key,row.repo,row.sha,String(index),row.recipe,q.fingerprint||"",target])
     }
     function storage() {collection.section=2; page=1}
     function showLibrary(key="") { collection.focusModel(key); page=1 }
@@ -163,13 +241,39 @@ Item {
         group=({"coding":0,"reasoning":0,"image":2,"vision":1,"music":3,"speech":4,"transcribe":4})[value] ?? -1
     }
     function open(payload) {
+        // Already open, perhaps on another workspace, so bring it forward.
+        if (opened) ToplevelManager.toplevels.values.find(w=>w.appId==="org.quickshell" && w.title===win.title)?.activate()
         opened=true
+        let request=payload
+        if (typeof request==="string") {
+            try {request=JSON.parse(request)} catch(e) {request={action:request}}
+        }
+        const action=request?.action
+        if (action==="region-ocr") {
+            page=10
+            studio.section=2
+            studio.runOp("desktop",{action:"region-ocr"})
+        }
+        if (action==="window-qa") {
+            page=10
+            studio.section=11
+            studio.runOp("copilot",{action:"window-qa"})
+        }
+        if (action==="hardware") page=4
+        if (typeof action==="string" && action.startsWith("pipeline:")) {
+            page=10
+            studio.fromSelection(action.slice(9))
+        }
+        if (["chat","explain","summarize","rewrite"].includes(action)) {
+            page=7
+            if (action!=="chat") chat.fromSelection(action)
+        }
         refreshOnOpen=true
         updateChecked=false
         rescan()
-        Qt.callLater(()=>{if (page===0 && search.visible) search.forceActiveFocus();else card.forceActiveFocus()})
+        Qt.callLater(()=>{if (page===0 && search.visible) search.forceActiveFocus();else if(page===7) chat.focusDraft();else card.forceActiveFocus()})
     }
-    function close() { opened=false; alert=null; expanded=null }
+    function close() { opened=false;clearPopups() }
     function dismiss() {
         if (shell) shell.hide("io.github.xxtj1xx.model-scout")
         else close()
@@ -182,8 +286,9 @@ Item {
         alert={title:title,detail:detail,label:label,args:args,danger:danger}
         cancelAlert.forceActiveFocus()
     }
-    function rescan() {
-        if (dashboard.running) {pendingScan=true;return}
+    function rescan(refresh=false) {
+        if (dashboard.running) {pendingScan=true;pendingRefresh=pendingRefresh||refresh;return}
+        dashboard.command=helper.concat(refresh?["dashboard","refresh"]:["dashboard"])
         dashboard.running=true
     }
     function load(q,refresh=false,mode="") {
@@ -193,6 +298,11 @@ Item {
         progress=online && mode!=="cache" ? t("Checking Hugging Face…") : t("Reading local catalog…")
         catalog.command=helper.concat(["browse",q,refresh?"refresh":mode,device==="NPU"?"Auto":device])
         catalog.running=true
+    }
+    function loadTrending(refresh=false) {
+        if (trends.running) return
+        trends.command=helper.concat(refresh?["trending","refresh"]:["trending"])
+        trends.running=true
     }
     function act(args) {
         if (args[0]==="start" && activeJobs.length) {
@@ -206,6 +316,7 @@ Item {
             serverDelay.restart()
         } else if (!controller.running) {
             controller.operation=args[0]
+            controller.previewArgs=args[0]==="preview"?args.slice(1):null
             controller.command=helper.concat(args)
             controller.running=true
             notify(t("Working…"))
@@ -219,16 +330,29 @@ Item {
     }
     function ingest(data) {
         if (data.error) { notify(data.error,true); return }
-        board=data; hw=data.hw; lib=data.lib; models=data.models; sensors=hw.sensors
+        board=data;personal=data.personal||{};hw=data.hw; lib=data.lib; models=data.models; sensors=hw.sensors
         jobs=data.downloads
+        if (!timeline.length && data.trend?.length) timeline=data.trend
+        record(sensors)
+        if (updateNotice) {
+            updateNotice=false
+            if (data.updates?.rows?.length) Quickshell.execDetached(["omarchy-notification-send","--app-name","Model Scout",
+                t("Model Scout"),String(data.updates.rows.length)+" "+t("updates to review in Library")])
+        }
         if (!started || refreshOnOpen) {
             started=true;refreshOnOpen=false
             load(scope,false)
+            loadTrending()
         }
         if (!updateChecked && online && data.prefs.autoUpdates && !busy &&
-            Date.now()/1000-(data.updates.at||0)>86400) {updateChecked=true;act(["updates"])}
+            Date.now()/1000-(data.updates.at||0)>86400) {updateChecked=true;updateNotice=true;act(["updates"])}
     }
-    onPageChanged:{expanded=null; alert=null; if (opened) card.forceActiveFocus()}
+    onPageChanged:if (opened) {
+        clearPopups();focusPanel()
+        if(page===6 && refreshOnOpen) rescan()
+        if(page===8) arena.refresh()
+        if(page===7) chat.focusDraft()
+    }
     readonly property var filteredRows:{
         let needle=search.text.trim().toLowerCase()
         return db.rows.filter(r=>(group<0 || r.group===group) && (!fits||r.quants.some(q=>!q.blocked))
@@ -250,11 +374,14 @@ Item {
 
     Process {
         id:dashboard
-        command:root.helper.concat(["dashboard"])
         stdout:SplitParser { onRead: line=>root.ingest(JSON.parse(line)) }
         onExited:code=>{
             if(code) root.notify(root.t("Scan failed · retry"),true)
-            if (root.pendingScan) { root.pendingScan=false;Qt.callLater(root.rescan) }
+            if (root.pendingScan) {
+                const refresh=root.pendingRefresh
+                root.pendingScan=false;root.pendingRefresh=false
+                Qt.callLater(()=>root.rescan(refresh))
+            }
         }
     }
     Process {
@@ -278,14 +405,34 @@ Item {
         }
     }
     Process {
+        id:trends
+        stdout:SplitParser {onRead:line=>{
+            const data=JSON.parse(line)
+            root.trending=data.trending||{rows:[],skipped:[],error:data.error||""}
+        }}
+    }
+    Process {
         id:controller
         property string operation:""
+        property var previewArgs:null
         stdout:SplitParser {
             onRead:line=>{
                 const data=JSON.parse(line)
                 root.notify(data.error||data.message||data.progress||"",!!data.error)
                 if (data.error && controller.operation==="verify") root.rescan()
+                if (data.error && controller.operation==="vote") play.rated=false
+                if (data.error && controller.operation==="updates") root.updateNotice=false
                 if (data.error || data.progress) return
+                if (data.preview) {
+                    if (root.opened && controller.previewArgs) {
+                        root.expanded=null
+                        root.review={args:controller.previewArgs,data:data.preview}
+                        if (data.preview.match) root.rescan()
+                    }
+                    controller.previewArgs=null
+                    return
+                }
+                if (data.personal) root.personal=data.personal
                 if (["download","upgrade","repair","npu"].includes(controller.operation)) root.page=5
                 if (["download","upgrade","repair","npu","control"].includes(controller.operation)) {
                     queue.running=true
@@ -297,11 +444,16 @@ Item {
                         root.refreshOnOpen=true
                     }
                     root.rescan()
-                    if (["remove","restore","purge","clear_part","verify"].includes(controller.operation)) root.load(root.scope,false,"cache")
+                    if (["remove","restore","purge","clear_part","verify","tuning"].includes(controller.operation)) root.load(root.scope,false,"cache")
                 }
             }
         }
-        onExited:code=>{if(code) root.notify(root.t("Operation failed · check Hardware"),true)}
+        onExited:code=>{
+            if (code) {
+                if (operation==="vote") play.rated=false
+                root.notify(root.t("Operation failed · check Hardware"),true)
+            }
+        }
     }
     Process {
         id:queue
@@ -333,7 +485,10 @@ Item {
             if (data.error) return
             const prev=root.hw.sensors||{}
             root.sensors=data
-            const changed=["hot","low","unplugged","throttle"].some(k=>prev[k]!==data[k])
+            root.record(data)
+            const warm=row=>Math.max(row.cpuTemp||0,row.gpuTemp||0,row.npuTemp||0)>=(root.cool?78:(root.hw.limit||85))
+            const changed=["hot","low","unplugged","throttle"].some(k=>prev[k]!==data[k]) ||
+                  warm(prev)!==warm(data)
             if ((changed || Math.abs((prev.available||0)-data.available)>root.gib) &&
                 !dashboard.running && !root.testing && !root.benchmarking) root.rescan()
         }}
@@ -343,7 +498,16 @@ Item {
     Timer { id:afterJob;interval:1800;onTriggered:{queue.running=true;root.rescan()} }
     Timer { interval:1200;running:root.opened && !!root.activeJobs.length;repeat:true;onTriggered:queue.running=true }
     Timer { interval:1700;running:root.opened && (!!root.lib.busy || root.serverPending || root.stopPending);repeat:true;onTriggered:library.running=true }
-    Timer { interval:root.page===4?3500:20000;running:root.opened && root.started;repeat:true;onTriggered:sample.running=true }
+    Timer {
+        interval:[4,6].includes(root.page)?5500:20000
+        running:root.opened && root.started
+        repeat:true
+        onTriggered:if (!sample.running) {
+            sample.command=root.helper.concat([4,6].includes(root.page)?["sensors","detail"]:["sensors"])
+            sample.running=true
+        }
+    }
+    Timer {interval:1600;repeat:true;running:root.opened && !!root.board.api?.stopping;onTriggered:root.rescan()}
 
     component Label: Ink {textFormat: Text.PlainText}
     component Action: Tap {}
@@ -353,45 +517,66 @@ Item {
         property var row:modelData
         property bool heading:index===0 || root.results[index-1]?.group!==row.group
     }
-    Ui.OverlayWindow {
+    // An ordinary window, so the compositor tiles, moves and closes it like any app.
+    FloatingWindow {
         id:win
-        shown:root.opened
-        exclusionMode:ExclusionMode.Normal
-        WlrLayershell.namespace:"io.github.xxtj1xx.model-scout"
-        MouseArea {anchors.fill:parent;onClicked:root.dismiss()}
+        visible:root.opened
+        title:"Model Scout"
+        color:root.bg
+        implicitWidth:root.s(1110)
+        implicitHeight:root.s(832)
+        onVisibleChanged:if(!visible && root.opened) root.dismiss()
         Rectangle {
             id:card
-            width:Math.min(parent.width-root.s(24),root.s(1012))
-            height:Math.min(parent.height-root.s(50),root.s(786))
-            anchors.centerIn:parent
+            // A tile can be any size. Below the smallest layout that works, shrink it whole.
+            readonly property real fit:Math.min(1,parent.width/root.s(640),parent.height/root.s(614))||1
+            width:parent.width/fit
+            height:parent.height/fit
+            scale:fit
+            transformOrigin:Item.TopLeft
             color:root.bg
-            border.width:1
-            border.color:Qt.tint(root.bg,Qt.rgba(root.accent.r,root.accent.g,root.accent.b,.64))
-            radius:root.s(14)
             clip:true
             focus:true
             Keys.onEscapePressed:{
                 if(root.alert) root.alert=null
+                else if(shelf.visible) shelf.dismiss()
+                else if(root.review) root.review=null
                 else if(root.expanded) root.expanded=null
                 else root.dismiss()
             }
             Keys.onPressed:event=>{
-                if (!root.alert && event.modifiers&Qt.ControlModifier && event.key>=Qt.Key_1 && event.key<=Qt.Key_6) {
-                    root.page=event.key-Qt.Key_1;event.accepted=true
+                if (!root.alert && !shelf.visible && !root.review && event.modifiers&Qt.ControlModifier && event.key>=Qt.Key_0 && event.key<=Qt.Key_9) {
+                    root.page=event.key===Qt.Key_0?9:event.key-Qt.Key_1;event.accepted=true
                 }
             }
-            MouseArea {anchors.fill:parent}
+            DropArea {
+                anchors.fill:parent
+                enabled:!root.alert && !root.review && !root.expanded && !shelf.visible
+                onEntered:drag=>{drag.accepted=drag.hasUrls}
+                onDropped:drop=>{
+                    const paths=[]
+                    for(const item of drop.urls) {
+                        const url=String(item)
+                        if(!url.startsWith("file:///")) {root.notify(root.t("Choose local files"),true);return}
+                        try {paths.push(decodeURIComponent(url.slice(7)))} catch(e){return}
+                    }
+                    root.acceptPaths(paths)
+                    drop.acceptProposedAction()
+                }
+            }
             ColumnLayout {
                 anchors.fill:parent
                 anchors.margins:root.s(root.shortView?14:22)
                 spacing:root.s(root.shortView?9:13)
-                enabled:!root.alert && !root.expanded
+                enabled:!root.alert && !root.expanded && !shelf.visible && !root.review
                 RowLayout {
                     spacing:root.s(9)
                     Ink {text:"󰭎";size:24;color:root.accent}
                     Ink {text:"Model Scout";size:19;font.bold:true}
-                    Ink {text:"3.0";size:11;color:root.muted;visible:!root.narrow}
+                    Ink {objectName:"releaseVersion";text:root.manifest?.version || "";size:11;color:root.muted;visible:!root.narrow}
                     Item {Layout.fillWidth:true}
+                    Ink {visible:!!root.board.api?.active;color:root.accent;text:"● API"}
+                    Ink {visible:root.cool && root.page!==6;color:root.accent;text:root.t("Cool mode")}
                     Ink {visible:!root.online;color:root.warn;text:root.t("Offline")}
                     Ink {
                         visible:root.started && !root.narrow
@@ -406,24 +591,25 @@ Item {
                     Tap {
                         text:dashboard.running?root.t("Scanning…"):root.t("Rescan")
                         enabled:!dashboard.running
-                        onClicked:root.rescan()
+                        onClicked:{root.rescan(true);if (root.started) root.load(root.scope,false,"cache")}
                     }
                     Tap {text:"✕";subtle:true;Accessible.name:root.t("Close");onClicked:root.dismiss()}
                 }
                 RowLayout {
                     spacing:root.s(3)
                     Repeater {
-                        model:root.tabs
+                        model:root.navOrder
                         Tap {
                             id:nav
-                            required property int index
-                            required property string modelData
+                            required property int modelData
                             Layout.fillWidth:true
-                            text:modelData+(index===1 && root.models.length?"  "+root.models.length:"")
-                            active:root.page===index
+                            Layout.minimumWidth:root.s(40)
+                            text:(root.narrow && modelData===3?root.t("Bench"):root.tabs[modelData])+
+                                (modelData===1 && root.models.length && !root.narrow?"  "+root.models.length:"")
+                            active:root.page===modelData || (modelData===1 && root.page===9)
                             subtle:true
                             compact:root.narrow
-                            onClicked:root.page=index
+                            onClicked:root.page=modelData
                         }
                     }
                 }
@@ -447,6 +633,19 @@ Item {
                                 model:root.goalLabels
                                 currentIndex:root.goals.indexOf(root.goal)
                                 onActivated:index=>root.selectGoal(root.goals[index])
+                            }
+                            Selector {
+                                id:defaultPicker
+                                Layout.preferredWidth:root.s(root.narrow?172:246)
+                                Layout.minimumWidth:0
+                                visible:!!root.defaultModels.length || !!root.preferred
+                                enabled:!root.busy
+                                Accessible.name:root.t("Task default")
+                                model:[root.t("Auto pick")].concat(root.defaultModels.map(m=>(root.favorite(m.key)?"★ ":"")+m.title+(m.quant?" · "+m.quant:"")+" / "+m.source))
+                                currentIndex:root.missingDefault?-1:root.defaults.indexOf(root.preferred)+1
+                                displayText:root.missingDefault?root.t("Default unavailable"):
+                                    root.preferred?root.t("Default")+" · "+(root.modelFor(root.preferred)?.title||""):root.t("Set default…")
+                                onActivated:index=>root.act(["default",root.goal,index>0?root.defaults[index-1]:""])
                             }
                             Item {Layout.fillWidth:true}
                             Repeater {
@@ -585,7 +784,7 @@ Item {
                                                 onClicked:{
                                                     let m=localRow.modelData
                                                     if (m.issue) root.showLibrary("npu-"+m.key)
-                                                    else if (!m.local) root.act(["npu",m.key])
+                                                    else if (!m.local) root.act(["preview","npu",m.key])
                                                     else if (m.ram) root.useModel("npu-"+m.key,"NPU",m.kind==="transcribe"?"transcribe":"balanced")
                                                     else root.useModel(m.key,"CPU",m.key==="kokoro"?"speech":"transcribe")
                                                 }
@@ -626,6 +825,12 @@ Item {
                     BenchView {id:bench;host:root;Layout.minimumHeight:0}
                     HardwareView {id:hardwareView;host:root;Layout.minimumHeight:0}
                     DownloadsView {id:downloadsView;host:root;Layout.minimumHeight:0}
+                    HomeView {id:home;host:root;Layout.minimumHeight:0}
+                    ChatView {id:chat;host:root;Layout.minimumHeight:0}
+                    ArenaView {id:arena;host:root;Layout.minimumHeight:0}
+                    StorageView {id:manager;host:root;Layout.minimumHeight:0}
+                    StudioView {id:studio;host:root;Layout.minimumHeight:0}
+                    WorkView {id:work;host:root;Layout.minimumHeight:0}
                 }
                 Rectangle {Layout.fillWidth:true;implicitHeight:1;color:root.track}
                 RowLayout {
@@ -637,7 +842,7 @@ Item {
                         text:root.message || ((root.serverPending || root.stopPending) && root.lib.message) ||
                             (root.page===0 && root.progress) || (root.activeJobs.length?root.activeJobs[0].message+" · "+root.activeJobs[0].title:"") ||
                             (root.board.updates?.rows.length?root.board.updates.rows.length+" "+root.t("updates to review in Library"):"") ||
-                            root.t("Ctrl 1–6  ·  Switch tabs     Esc  ·  Close")
+                            root.t("Ctrl 1–9  ·  Switch tabs     Esc  ·  Close")
                     }
                     Ink {
                         size:11
@@ -658,6 +863,10 @@ Item {
                         Tap {text:root.t("Back")+"  Esc";onClicked:root.expanded=null}
                     }
                     Ink {text:root.t("Select a variant. Existing files are reused and verified.");color:root.muted}
+                    Ink {
+                        visible:!!root.expanded?.advice;Layout.fillWidth:true;color:root.accent
+                        text:root.t("Recommended")+"  ·  "+(root.expanded?.advice||"")
+                    }
                     ListView {
                         Layout.fillWidth:true;Layout.fillHeight:true;clip:true
                         model:root.expanded?.quants||[]
@@ -692,6 +901,7 @@ Item {
                                     Ink {required property var modelData;width:optionBody.width;text:modelData[0]+"  ·  "+root.amount(modelData[1]);elide:Text.ElideMiddle;color:root.muted;size:11}
                                 }
                                 Ink {text:root.expanded?root.costs(root.expanded,option.modelData):"";color:root.muted}
+                                Ink {width:parent.width;text:root.hint(option.modelData);visible:!!text;color:root.accent;size:11}
                             }
                             MouseArea {
                                 id:pick;anchors.fill:parent;hoverEnabled:true;cursorShape:Qt.PointingHandCursor
@@ -705,6 +915,16 @@ Item {
                         }
                     }
                 }
+            }
+            PromptShelf {
+                id:shelf
+                anchors.fill:parent;anchors.margins:root.s(3)
+                host:root
+                onChosen:text=>play.applyTemplate(text)
+            }
+            TransferReview {
+                anchors.fill:parent;anchors.margins:root.s(3)
+                host:root
             }
             Rectangle {
                 anchors.fill:parent
@@ -842,13 +1062,33 @@ Item {
                     text:line.q.blocked || "";color:root.muted;size:11
                 }
                 Tap {
-                    visible:!!line.installed || !line.q.blocked
+                    visible:!!line.installed || !line.q.blocked || line.q.blocked==="Not enough disk"
                     active:!!line.installed
                     compact:true
-                    enabled:!!line.installed || (root.online && !root.busy && !line.q.blocked)
+                    enabled:!!line.installed || (root.online && !root.busy && (!line.q.blocked || line.q.blocked==="Not enough disk"))
                     text:line.installed ? (line.installed.running?"Running ✓":"Installed ✓"):
-                        line.local?root.t("Add")+" "+root.amount(line.q.remaining):root.t("Download")+" ↓"
+                        line.q.blocked?root.t("Review"):line.local?root.t("Add")+" "+root.amount(line.q.remaining):root.t("Download")+" ↓"
                     onClicked:root.install(line.info,line.choice)
+                }
+            }
+            RowLayout {
+                width:parent.width
+                visible:!!line.info.advice
+                Ink {
+                    Layout.fillWidth:true
+                    text:(line.info.recommended===line.choice?root.t("Recommended"):
+                        root.t("Recommended")+" · "+line.info.quants[line.info.recommended]?.label)+
+                        (root.hint(line.q)?"   /   "+root.hint(line.q):"")
+                    color:root.accent;size:11
+                }
+                Tap {
+                    visible:line.q.smaller!==undefined;compact:true;subtle:true
+                    text:root.t("Smaller")+" · "+(line.info.quants[line.q.smaller]?.label||"")
+                    onClicked:{
+                        let next=Object.assign({},root.choices)
+                        next[line.info.repo+"|"+line.info.recipe]=line.q.smaller
+                        root.choices=next
+                    }
                 }
             }
             RowLayout {

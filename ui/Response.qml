@@ -10,6 +10,8 @@ Rectangle {
     property string status:""
     property string partial:""
     property string caption:""
+    property bool concealed:false
+    property bool waiting:false
     color:host.surface
     radius:host.s(8)
     border.color:host.track
@@ -20,7 +22,7 @@ Rectangle {
         RowLayout {
             Ink {
                 Layout.fillWidth:true;elide:Text.ElideMiddle;font.bold:true
-                text:view.result ? view.result.title+"  ·  "+view.result.device:view.caption
+                text:view.result && !view.concealed ? (view.caption.length===1?view.caption+"  ·  ":"")+view.result.title+"  ·  "+view.result.device:view.caption
                 color:view.host.accent
             }
             Tap {
@@ -33,7 +35,7 @@ Rectangle {
             clip:true
             C.TextArea {
                 id:answer
-                text:view.result?.text||view.partial
+                text:view.waiting?"":(view.result?.text||view.partial)
                 readOnly:true;selectByMouse:true;wrapMode:TextEdit.Wrap
                 textFormat:TextEdit.PlainText
                 color:view.host.fg
@@ -41,12 +43,12 @@ Rectangle {
                 font.pixelSize:view.host.s(13)
                 background:null
                 topPadding:0;bottomPadding:0;leftPadding:0
-                placeholderText: view.status||view.host.t("Output appears here.")
+                placeholderText:view.waiting?view.host.t("Preparing both answers…"):view.status||view.host.t("Output appears here.")
                 placeholderTextColor:view.host.muted
             }
         }
         Ink {
-            id:sample;visible:!!view.result?.tps
+            id:sample;visible:!!view.result?.tps && !view.concealed
             Layout.fillWidth:true;color:view.host.muted;size:11
             text:view.result?.tps ? view.result.tps.toFixed(1)+" tok/s  ·  "+Math.round(view.result.ttft)+" ms first token  ·  "+view.result.seconds+" s":""
         }

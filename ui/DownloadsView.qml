@@ -7,6 +7,7 @@ ColumnLayout {
     id:view
     required property var host
     spacing:host.s(12)
+    readonly property var waiting:host.jobs.filter(j=>j.state==="queued").map(j=>j.id)
     function eta(n) {
         if (!n) return ""
         if (n<60) return n+" s"
@@ -61,6 +62,20 @@ ColumnLayout {
                         text:view.host.amount(job.modelData.done)+" / "+view.host.amount(job.modelData.total)+
                              (job.modelData.speed?"   "+view.host.amount(job.modelData.speed)+"/s":"")+
                              (job.modelData.eta?"   ~"+view.eta(job.modelData.eta):"")
+                    }
+                    Tap {
+                        visible:job.phase==="queued" && view.waiting.length>1
+                        enabled:!view.host.busy && view.waiting.indexOf(job.modelData.id)>0
+                        text:"↑";compact:true
+                        Accessible.name:view.host.t("Move earlier")
+                        onClicked:view.host.act(["control",job.modelData.id,"earlier"])
+                    }
+                    Tap {
+                        visible:job.phase==="queued" && view.waiting.length>1
+                        enabled:!view.host.busy && view.waiting.indexOf(job.modelData.id)<view.waiting.length-1
+                        text:"↓";compact:true
+                        Accessible.name:view.host.t("Move later")
+                        onClicked:view.host.act(["control",job.modelData.id,"later"])
                     }
                     Tap {
                         visible:job.phase==="complete"

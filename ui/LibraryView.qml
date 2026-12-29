@@ -8,8 +8,9 @@ ColumnLayout {
     required property var host
     property int section:0
     property string source:""
+    property bool favoritesOnly:false
     readonly property var sources:[""].concat(Array.from(new Set(host.models.map(m=>m.source))))
-    readonly property var rows:host.models.filter(m=>(!source || m.source===source) &&
+    readonly property var rows:host.models.filter(m=>(!favoritesOnly || host.favorite(m.key)) && (!source || m.source===source) &&
         (m.title+" "+m.format+" "+m.repo+" "+m.quant+" "+m.source+" "+m.kind+" "+m.aliases.join(" ")).toLowerCase().includes(filter.text.trim().toLowerCase()))
     readonly property var chosen:rows.find(m=>m.key===host.libraryKey) || rows[0] || null
     readonly property var updates:host.board.updates?.rows||[]
@@ -20,7 +21,7 @@ ColumnLayout {
     onSourcesChanged:if (source && !sources.includes(source)) source=""
     function focusModel(key) {
         section=0
-        source=""
+        source="";favoritesOnly=false
         filter.clear()
         host.libraryKey=key
         Qt.callLater(()=>{
@@ -43,6 +44,7 @@ ColumnLayout {
         }
         Item {Layout.fillWidth:true}
         Ink {visible:!view.host.narrow;color:view.host.muted;text:view.host.amount(view.host.hw.disk)+" "+view.host.t("disk free")}
+        Tap {text:view.host.t("Manage");onClicked:view.host.manage()}
         Tap {
             text:view.host.t("Check updates")
             enabled:view.host.online && !view.host.busy
@@ -56,6 +58,11 @@ ColumnLayout {
             model:view.sources.map(x=>x||view.host.t("All sources"))
             currentIndex:Math.max(0,view.sources.indexOf(view.source))
             onActivated:index=>view.source=view.sources[index]
+        }
+        Tap {
+            text:"★ "+view.host.t("Favorites")
+            active:view.favoritesOnly
+            onClicked:view.favoritesOnly=!view.favoritesOnly
         }
         Ink {text:view.rows.length+" / "+view.host.models.length;color:view.host.muted}
     }
@@ -95,7 +102,7 @@ ColumnLayout {
                             Layout.fillWidth:true
                             font.bold:true;size:13
                             elide:Text.ElideMiddle
-                            text:row.modelData.title
+                            text:(view.host.favorite(row.modelData.key)?"★  ":"")+row.modelData.title
                         }
                         Ink {text:view.host.amount(row.modelData.size);size:11;color:view.host.muted}
                     }
@@ -106,9 +113,9 @@ ColumnLayout {
                             color:view.host.muted;size:11
                         }
                         Ink {
-                            text:!row.modelData.complete?view.host.t("Needs repair"):row.modelData.running?view.host.t("Running ✓"):
-                                view.host.usable(row.modelData)?view.host.routeLabel(row.modelData):row.modelData.routes[0]?.blocked||view.host.t("Inventory only")
-                            color:!row.modelData.complete?view.host.warn:row.modelData.running?view.host.accent:view.host.muted
+                            text:!row.modelData.complete?view.host.t("Needs repair"):row.modelData.running||row.modelData.outside?view.host.t("Running ✓"):
+                                view.host.usable(row.modelData)?view.host.testLine(row.modelData)||view.host.routeLabel(row.modelData):row.modelData.routes[0]?.blocked||view.host.t("Inventory only")
+                            color:!row.modelData.complete?view.host.warn:row.modelData.running||row.modelData.outside?view.host.accent:view.host.muted
                             size:10
                         }
                     }
@@ -139,15 +146,37 @@ ColumnLayout {
                 ColumnLayout {
                     id:body
                     readonly property var item:view.chosen||({})
+                    readonly property var preferences:view.host.goals.map((goal,i)=>{
+                        const votes=view.host.personal.ratings?.[goal]?.[item.key]
+                        const selected=view.host.personal.defaults?.[goal]===item.key && !!item.key
+                        return selected||votes ? view.host.goalLabels[i]+"  ·  "+
+                            [selected?view.host.t("Default"):"",votes?votes.wins+" / "+(votes.wins+votes.losses)+" "+view.host.t("wins"):""].filter(Boolean).join("  ·  "):""
+                    }).filter(Boolean)
                     width:detail.width-view.host.s(10)
                     spacing:view.host.s(11)
-                    Ink {
-                        text:body.item.managed?view.host.t("SCOUT LIBRARY"):view.host.t("EXTERNAL  /  READ ONLY")
-                        color:view.host.accent;font.bold:true;size:10;font.letterSpacing:1.1
+                    RowLayout {
+                        Ink {
+                            Layout.fillWidth:true
+                            text:body.item.managed?view.host.t("SCOUT LIBRARY"):view.host.t("EXTERNAL  /  READ ONLY")
+                            color:view.host.accent;font.bold:true;size:10;font.letterSpacing:1.1
+                        }
+                        Tap {
+                            active:view.host.favorite(body.item.key)
+                            compact:true
+                            text:active?"★":"☆"
+                            enabled:!view.host.busy
+                            Accessible.name:active?view.host.t("Remove from favorites"):view.host.t("Add to favorites")
+                            onClicked:view.host.act(["favorite",body.item.key,active?"off":"on"])
+                        }
                     }
                     Ink {
                         Layout.fillWidth:true;size:16;font.bold:true
                         text:body.item.title||"";wrapMode:Text.Wrap;maximumLineCount:3
+                    }
+                    Ink {
+                        visible:!!body.preferences.length
+                        Layout.fillWidth:true;color:view.host.accent;wrapMode:Text.Wrap;size:11
+                        text:body.preferences.join("\n")
                     }
                     Ink {
                         Layout.fillWidth:true;wrapMode:Text.Wrap;color:view.host.muted
@@ -168,6 +197,21 @@ ColumnLayout {
                         text:body.item.issue || (!body.item.complete?view.host.t("Files missing or incomplete"):
                             (body.item.files===1?view.host.t("1 file"):(body.item.files||0)+" "+view.host.t("files"))+"  ·  "+(body.item.verified?view.host.t("Hash checked ✓"):view.host.t("Downloaded ✓")))
                         color:body.item.complete?view.host.fg:view.host.warn
+                    }
+                    Ink {
+                        visible:!!body.item.outside
+                        Layout.fillWidth:true;wrapMode:Text.Wrap;color:view.host.accent
+                        text:view.host.t("Running now in another app")+(body.item.outside?.context?"  ·  "+Math.round(body.item.outside.context/1024)+"K "+view.host.t("context"):"")
+                    }
+                    Ink {
+                        visible:!!body.item.streamed
+                        Layout.fillWidth:true;wrapMode:Text.Wrap;size:11;color:view.host.muted
+                        text:view.host.amount(body.item.streamed)+" "+view.host.t("read from disk as needed, not kept in RAM")
+                    }
+                    Ink {
+                        visible:!!body.item.tested;Layout.fillWidth:true;wrapMode:Text.Wrap
+                        color:body.item.tested?.ok?view.host.accent:view.host.warn
+                        text:view.host.testLine(body.item)+(body.item.tested?.reason?"  ·  "+body.item.tested.reason:"")
                     }
                     Rectangle {Layout.fillWidth:true;implicitHeight:1;color:view.host.track}
                     Repeater {
@@ -198,6 +242,12 @@ ColumnLayout {
                             text:view.host.t("Try model");solid:true
                             enabled:view.host.usable(view.chosen) && !view.host.testing
                             onClicked:view.host.useModel(body.item.key)
+                        }
+                        Tap {
+                            visible:["text","npu","vision"].includes(body.item.kind) && !!body.item.routes?.length
+                            text:view.host.t("Chat")
+                            enabled:view.host.usable(view.chosen) && !view.host.testing
+                            onClicked:view.host.openChat(body.item.key)
                         }
                         Tap {
                             visible:["text","npu","vision"].includes(body.item.kind) && !!body.item.routes?.length
@@ -234,7 +284,12 @@ ColumnLayout {
                             onClicked:view.host.act(["verify",body.item.key])
                         }
                         Tap {
-                            text:view.host.t("Repair");compact:true;visible:!!body.item.managed
+                            text:view.host.t("Move");compact:true;visible:!!body.item.managed
+                            enabled:!!body.item.complete && !body.item.running && !view.host.testing && !view.host.benchmarking
+                            onClicked:view.host.manage(body.item.key)
+                        }
+                        Tap {
+                            text:view.host.t("Repair");compact:true;visible:!!body.item.managed && !body.item.imported
                             enabled:view.host.online && !view.host.busy && !body.item.running && !view.host.testing && !view.host.benchmarking
                             onClicked:view.host.confirm(view.host.t("Repair model?"),
                                 body.item.title+"\n"+view.host.t("Verify the original files and download only missing or damaged parts."),
@@ -299,11 +354,7 @@ ColumnLayout {
                     Tap {
                         text:view.host.t("Review")
                         visible:!!change.modelData.revision;enabled:view.host.online && !view.host.busy
-                        onClicked:view.host.confirm(view.host.t("Install alongside current model?"),
-                            change.modelData.repo+"\n"+change.modelData.quant+"  ·  "+view.host.amount(change.modelData.size)+"\n"+
-                            change.modelData.original.slice(0,9)+" → "+change.modelData.revision.slice(0,9)+"\n"+
-                            view.host.t("Estimated download")+"  ·  "+view.host.amount(change.modelData.remaining??change.modelData.size),
-                            view.host.t("Download"),["upgrade",change.modelData.key,change.modelData.revision])
+                        onClicked:view.host.act(["preview","upgrade",change.modelData.key,change.modelData.revision])
                     }
                     Tap {
                         text:view.host.t("Restore");visible:!!change.modelData.at

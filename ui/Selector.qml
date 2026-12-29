@@ -43,6 +43,9 @@ C.ComboBox {
         }
     }
     popup: C.Popup {
+        // Popups live outside the panel, so match its scale in a small tile.
+        onAboutToShow: scale=box.mapToItem(null,1,0).x-box.mapToItem(null,0,0).x
+        transformOrigin: C.Popup.TopLeft
         y: box.height+3
         width:box.width
         implicitHeight: Math.min(Commons.Style.space(305),list.contentHeight+padding*2)

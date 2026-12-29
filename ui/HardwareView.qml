@@ -12,6 +12,8 @@ Flickable {
     readonly property var npu:hw.local?.device||({})
     readonly property var prefs:host.board.prefs||({})
     readonly property var fixes:host.board.fixes||[]
+    readonly property var api:host.board.api||({})
+    readonly property var tuning:host.board.tuning||({})
     readonly property var runtimes:hw.runtimes||[]
     clip:true
     boundsBehavior:Flickable.StopAtBounds
@@ -67,6 +69,32 @@ Flickable {
                         Ink {text:chip.modelData.val!=null?view.host.t(chip.modelData.label):view.host.t("No utilization sensor");size:10;color:view.host.muted}
                     }
                 }
+            }
+        }
+        RowLayout {
+            Ink {text:view.host.t("Scout performance");font.bold:true;Layout.fillWidth:true}
+            Modes {host:view.host}
+        }
+        Ink {
+            Layout.fillWidth:true;wrapMode:Text.Wrap;size:11;color:view.host.muted
+            text:(view.hw.threads||4)+" "+view.host.t("text threads")+"   /   "+view.host.t("New runs below")+" "+
+                (view.hw.limit||85)+" °C.  "+view.host.t("Modes affect local runs in Scout. Your system power profile stays unchanged.")
+        }
+        RowLayout {
+            ColumnLayout {
+                Layout.fillWidth:true
+                Ink {text:view.host.t("Cool mode");font.bold:true}
+                Ink {
+                    text:view.host.t("Use up to two llama.cpp text threads and prefer the NPU. Hold new tests at 78 °C or above. Running jobs continue.")
+                    Layout.fillWidth:true;wrapMode:Text.Wrap;size:11;color:view.host.muted
+                }
+            }
+            Tap {
+                active:view.host.cool
+                text:active?view.host.t("On"):view.host.t("Off")
+                enabled:!view.host.busy
+                Accessible.name:view.host.t("Cool mode")
+                onClicked:view.host.act(["preference","coolMode",view.host.cool?"off":"on"])
             }
         }
         RowLayout {
@@ -137,6 +165,70 @@ Flickable {
         Rectangle {Layout.fillWidth:true;implicitHeight:1;color:view.host.track}
         Ink {text:view.host.t("Privacy and updates");font.bold:true;size:14}
         RowLayout {
+            Ink {Layout.fillWidth:true;text:view.host.t("Local chat API");font.bold:true;size:15}
+            Ink {text:view.api.stopping?view.host.t("Stopping…"):view.api.active?view.host.t("Active"):view.host.t("Inactive");color:view.api.active?view.host.accent:view.host.muted}
+            Tap {
+                text:view.api.active?view.host.t("Stop API"):view.host.t("Start API")
+                enabled:!view.host.busy && !view.api.stopping
+                onClicked:if(view.api.active)view.host.act(["api","stop"])
+                    else view.host.confirm(view.host.t("Start the local chat API?"),
+                        view.host.t("Apps with the local key can run text prompts on this machine. The service listens on loopback and stays active after closing the panel until you stop it."),
+                        view.host.t("Start API"),["api","start"])
+            }
+        }
+        Ink {
+            Layout.fillWidth:true;wrapMode:Text.WrapAnywhere;size:11;color:view.host.muted
+            text:(view.api.active?view.api.url+"   ·   "+view.host.t("Key file")+"  "+view.api.keyFile+"\n":"")+
+                (view.api.pi?view.host.t("Restart Pi after starting the API. Select model-scout-api/auto in text-only mode."):
+                   view.host.t("Optional Pi extension included. Only text chat is supported."))
+        }
+        Ink {
+            visible:!!view.api.lastError?.message
+            Layout.fillWidth:true;wrapMode:Text.Wrap;size:11;color:view.host.warn
+            text:view.api.lastError?view.host.t("Last API error")+"  ·  "+view.api.lastError.message:""
+        }
+        Rectangle {Layout.fillWidth:true;implicitHeight:1;color:view.host.track}
+        Ink {text:view.host.t("Preferences & privacy");size:15;font.bold:true}
+        Repeater {
+            model:[
+                ["learn",view.host.t("Learn from completed runs"),view.host.t("Use the last 250 local model and task choices to improve suggestions. No prompts are saved. Turning this off clears the counts.")],
+                ["keepSensors",view.host.t("Keep hardware history"),view.host.t("Store up to 720 readings locally while the panel is open. Process names are excluded. Turning this off clears the saved readings.")],
+                ["bar",view.host.t("Status in the bar"),view.host.t("Show CPU temperature and active Scout workloads beside the telescope.")]
+            ]
+            RowLayout {
+                id:option
+                required property var modelData
+                ColumnLayout {
+                    Layout.fillWidth:true
+                    Ink {text:option.modelData[1];font.bold:true}
+                    Ink {text:option.modelData[2];Layout.fillWidth:true;wrapMode:Text.Wrap;size:11;color:view.host.muted}
+                }
+                Tap {
+                    active:!!view.tuning[option.modelData[0]];enabled:!view.host.busy
+                    text:active?view.host.t("On"):view.host.t("Off")
+                    Accessible.name:option.modelData[1]
+                    onClicked:view.host.act(["tuning",option.modelData[0],active?"off":"on"])
+                }
+            }
+        }
+        RowLayout {
+            ColumnLayout {
+                Layout.fillWidth:true
+                Ink {text:view.host.t("Comparison votes")+"  ·  "+(view.host.personal.votes||0);font.bold:true}
+                Ink {
+                    Layout.fillWidth:true;color:view.host.personal.error?view.host.warn:view.host.muted;size:11;wrapMode:Text.Wrap
+                    text:view.host.personal.error||view.host.t("Only the task and model identifiers are saved with a vote. Manage saved prompts in Playground.")
+                }
+            }
+            Tap {
+                text:view.host.t("Reset votes")
+                enabled:!view.host.busy && !!view.host.personal.votes
+                onClicked:view.host.confirm(view.host.t("Reset comparison votes?"),
+                    view.host.t("Forget all model preferences learned from votes. Favorites, task defaults, prompts and benchmarks stay in place."),
+                    view.host.t("Reset votes"),["reset-votes"],true)
+            }
+        }
+        RowLayout {
             ColumnLayout {
                 Layout.fillWidth:true
                 Ink {text:view.host.t("Offline mode");font.bold:true}
@@ -158,6 +250,60 @@ Flickable {
                 active:!!view.prefs.autoUpdates;text:view.prefs.autoUpdates?view.host.t("On"):view.host.t("Off")
                 enabled:view.host.online && !view.host.busy
                 onClicked:view.host.act(["preference","autoUpdates",view.prefs.autoUpdates?"off":"on"])
+            }
+        }
+        Rectangle {Layout.fillWidth:true;implicitHeight:1;color:view.host.track}
+        Ink {text:view.host.t("Context & acceleration");font.bold:true;size:15}
+        RowLayout {
+            ColumnLayout {
+                Layout.fillWidth:true
+                Ink {text:view.host.t("Context window");font.bold:true}
+                Ink {text:view.host.t("Maximum context tokens for llama.cpp sessions, clamped automatically to available RAM.");Layout.fillWidth:true;color:view.host.muted;size:11;wrapMode:Text.Wrap}
+            }
+            Selector {
+                Layout.preferredWidth:view.host.s(110)
+                model:["4096","8192","16384","32768"]
+                currentIndex:[4096,8192,16384,32768].indexOf(view.tuning.context||4096)
+                enabled:!view.host.busy
+                onActivated:index=>view.host.act(["tuning","context",String([4096,8192,16384,32768][index])])
+            }
+        }
+        RowLayout {
+            ColumnLayout {
+                Layout.fillWidth:true
+                Ink {text:view.host.t("KV cache format");font.bold:true}
+                Ink {text:view.host.t("Quantized KV cache lowers memory pressure at long context lengths.");Layout.fillWidth:true;color:view.host.muted;size:11;wrapMode:Text.Wrap}
+            }
+            Selector {
+                Layout.preferredWidth:view.host.s(110)
+                model:["f16","q8_0","q4_0"]
+                currentIndex:["f16","q8_0","q4_0"].indexOf(view.tuning.kvCache||"f16")
+                enabled:!view.host.busy
+                onActivated:index=>view.host.act(["tuning","kvCache",["f16","q8_0","q4_0"][index]])
+            }
+        }
+        RowLayout {
+            ColumnLayout {
+                Layout.fillWidth:true
+                Ink {text:view.host.t("Speculative draft decoding");font.bold:true}
+                Ink {text:view.host.t("Pair a smaller matching GGUF from the same model family when available.");Layout.fillWidth:true;color:view.host.muted;size:11;wrapMode:Text.Wrap}
+            }
+            Tap {
+                active:!!view.tuning.speculative;text:view.tuning.speculative?view.host.t("On"):view.host.t("Off")
+                enabled:!view.host.busy
+                onClicked:view.host.act(["tuning","speculative",view.tuning.speculative?"off":"on"])
+            }
+        }
+        RowLayout {
+            ColumnLayout {
+                Layout.fillWidth:true
+                Ink {text:view.host.t("Smart complexity routing");font.bold:true}
+                Ink {text:view.host.t("Classify prompt complexity locally and pick fast NPU/small models for summaries or strong models for code and reasoning.");Layout.fillWidth:true;color:view.host.muted;size:11;wrapMode:Text.Wrap}
+            }
+            Tap {
+                active:!!view.tuning.smartRouting;text:view.tuning.smartRouting?view.host.t("On"):view.host.t("Off")
+                enabled:!view.host.busy
+                onClicked:view.host.act(["tuning","smartRouting",view.tuning.smartRouting?"off":"on"])
             }
         }
     }

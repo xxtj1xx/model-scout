@@ -5,6 +5,7 @@ import Quickshell.Io
 Process {
     id:worker
     required property var host
+    property string operation:"run"
     property string payload:""
     property bool cancelled:false
     property bool received:false
@@ -12,7 +13,7 @@ Process {
     signal delta(string piece)
     signal resultReady(var data)
     signal finished(bool success)
-    command:host.helper.concat(["run"])
+    command:host.helper.concat([operation])
     function begin(request) {
         if (running) return
         status=host.t("Checking local devices…")
