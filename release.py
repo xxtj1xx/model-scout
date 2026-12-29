@@ -18,15 +18,34 @@ ROOT = Path(__file__).resolve().parent
 PLUGIN = "io.github.xxtj1xx.model-scout"
 FILES = (
     """
-    LICENSE README.md CHANGELOG.md COMPATIBILITY.md preview.png
+    activity.py model_files.py runtime_health.py task_replay.py
+    ui/FlowView.qml ui/ReviewDiff.qml ui/RecordingView.qml recordings.py direct_cpu.py patch_lab.py sandbox_checks.py model_trials.py ui/ReviewView.qml ui/TrialsView.qml docs/PRODUCT-PLAN.md
+    ui/RuntimeView.qml ui/ReviewSources.qml
+    ui/WorkRequest.qml
+    ui/WorkView.qml
+    calibration.py
+    ui/TuneView.qml
+    ui/QueueView.qml
+    ui/WorkInput.qml
+    work_queue.py
+    work_store.py
+    project_files.py
+    projects.py
+    ui/ProjectChoice.qml
+    ui/ProjectsView.qml
+    LICENSE README.md CHANGELOG.md COMPATIBILITY.md ROADMAP.md preview.png
     docs/library.png docs/benchmark.png docs/npu.png docs/playground.png docs/hardware.png
+    docs/prompts.png docs/review.png docs/chat.png docs/arena.png
     manifest.json model-scout.svg launcher.desktop.in ScoutButton.qml
     i18n/en.json npu-models.json npu-speech.json
-    catalog.py desk.py engines.py hardware.py inference.py inventory.py local_models.py
-    maintenance.py npu_worker.py recommend.py routing.py scout.py telemetry.py transfers.py workloads.py
+    adapters.py advisor.py agent_loop.py arena.py bar_status.py bridge.py capability_broker.py conversation.py copilot_desk.py council.py desktop_io.py doctor.py embeddings.py fleet.py fleet_cluster.py graph_rag.py insights.py jobs.py knowledge.py mcp_bridge.py memory_vault.py observability.py packs.py pipelines.py profiles_mgr.py smart_router.py storage.py studio.py swarm_local.py training_lab.py vitals.py voice_assistant.py volumes.py model-scout-api.ts
+    catalog.py desk.py engines.py experiments.py hardware.py inference.py inventory.py local_models.py
+    maintenance.py npu_worker.py personal.py recommend.py trending.py checkup.py routing.py scout.py telemetry.py transfers.py workloads.py
     ui/ScoutPanel.qml ui/LibraryView.qml ui/PlaygroundView.qml ui/BenchView.qml
     ui/DownloadsView.qml ui/HardwareView.qml ui/Meter.qml ui/Ink.qml ui/Tap.qml
     ui/Field.qml ui/Selector.qml ui/RunPicker.qml ui/RunProcess.qml ui/Response.qml
+    ui/ArenaView.qml ui/HomeView.qml ui/ChatView.qml ui/StorageView.qml ui/StudioView.qml ui/Modes.qml ui/Trend.qml
+    ui/PromptShelf.qml ui/TransferReview.qml
 """
 ).split()
 
@@ -63,6 +82,7 @@ def validate(root=ROOT):
 def run_checks():
     commands = [
         [sys.executable, "-B", "-m", "unittest", "discover"],
+        [sys.executable, "-B", "tests/review_demo.py"],
         [sys.executable, "-B", "tests/panel_test.py"],
         [sys.executable, "-B", "tests/panel_test.py", "--compact", "--light"],
         [sys.executable, "-B", "lint.py"],
@@ -103,7 +123,7 @@ def check_archive(path, root=ROOT):
             validate(clean)
             # Catch missing Python modules before installing on a user's machine.
             subprocess.run(
-                [sys.executable, "-B", "-c", "import desk, npu_worker"],
+                [sys.executable, "-B", "-c", "import desk, npu_worker, storage, arena, bridge, embeddings, fleet, fleet_cluster, graph_rag, knowledge, pipelines, studio, adapters, jobs, advisor, agent_loop, desktop_io, mcp_bridge, memory_vault, council, swarm_local, smart_router, observability, profiles_mgr, packs, doctor, capability_broker, insights, conversation, volumes, vitals, voice_assistant, copilot_desk, training_lab"],
                 check=True,
                 cwd=clean,
                 env={k: v for k, v in os.environ.items() if k != "PYTHONPATH"},
@@ -139,10 +159,15 @@ def build(output, version):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "build"], nargs="?", default="check")
+    parser.add_argument("action", choices=["check", "build", "preview"], nargs="?", default="check",
+                        help="preview packages a development snapshot with archive checks only")
     parser.add_argument("--output", type=Path, default=ROOT.parent)
     args = parser.parse_args()
     version = validate()
+    if args.action == "preview":
+        build(args.output, version + "-preview")
+        print("Development preview only · release checks still required")
+        return
     run_checks()
     if args.action == "build":
         build(args.output, version)

@@ -1,5 +1,7 @@
 """Model Scout hardware, local library and explicit install/start actions."""
+import volumes
 
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -79,7 +81,7 @@ def server_active(uid):
 
 def files_present(uid, item):
     files = [[Path(n).name, size, d] for n, size, d in item.get("files", [])]
-    return local_models.complete(DATA / uid, files)
+    return local_models.complete(volumes.location(uid,DATA/uid), files)
 
 
 def matching_install(items, files, recipe):
@@ -203,7 +205,7 @@ def download(folder, q, sources):
         try:
             signal.setitimer(signal.ITIMER_REAL, deadline)
             with (
-                urlopen(Request(url, headers={"User-Agent": "ModelScout/2.0"}), timeout=60) as src,
+                urlopen(Request(url, headers={"User-Agent": catalog.USER_AGENT}), timeout=60) as src,
                 tmp.open("xb") as out,
             ):
                 while chunk := src.read(2**20):
@@ -235,13 +237,19 @@ def download(folder, q, sources):
             tmp.unlink(missing_ok=True)
 
 
-def reuse_files(folder, files, items, external=None):
+def reuse_files(folder, files, items, external=None, *, stage=False):
     available = catalog.local_files(items, DATA)
     if folder.is_symlink() or folder.parent.is_symlink():
         raise ValueError("Invalid install directory")
     for name, size, digest in files:
         source = available.get((size, digest))
         target = folder / Path(name).name
+        if stage:
+            # A repair must not expose even a locally reused file until the
+            # rest of the bundle has passed verification.
+            if target.exists() or target.is_symlink():
+                continue
+            target = folder / (".scout-" + digest + ".part")
         if not source and external and not target.exists():
             source = external.get((size, digest))
             if source and verify(source, size, digest):
@@ -259,7 +267,18 @@ def reuse_files(folder, files, items, external=None):
             except FileExistsError:
                 pass
             except OSError as exc:
-                raise ValueError("Cannot reuse local weights · check library storage") from exc
+                if exc.errno not in (errno.EXDEV,errno.EOPNOTSUPP,errno.EMLINK):
+                    raise ValueError("Cannot reuse local weights · check library storage") from exc
+                # A hard link cannot cross volumes. Never silently redownload these bytes.
+                import storage
+                storage.ensure_space(folder,size)
+                temporary=folder/(".copy-"+secrets.token_hex(8))
+                try:
+                    storage.copy_part(source,temporary,digest,lambda _:None)
+                    if target.exists() or target.is_symlink():raise ValueError("Target changed · retry")
+                    temporary.rename(target)
+                finally:
+                    temporary.unlink(missing_ok=True)
     # download() hashes every linked file before counting it as complete.
 
 
@@ -334,19 +353,24 @@ def install(
         if server_active(repair):
             raise ValueError("Stop the server before repairing it")
         uid = repair
+    if (DATA/"removed"/(uid+".json")).exists():
+        raise ValueError("Restore the earlier copy from Library storage first")
     if not downloader:
         status("Checking licenses, file sizes and hashes…")
     sources = check_sources(row, q, specs.get(recipe))
-    folder = DATA / uid
+    folder = volumes.location(uid,DATA/uid,strict=True)
+    if volumes.moved(uid) and not folder.is_dir():
+        raise ValueError("Restore the moved model or reconnect its drive first")
     available = None
     if downloader:
         available = inventory.by_hash(inventory.external_entries(), q["files"])
-    reuse_files(folder if folder.exists() else CACHE / uid, q["files"], items, available)
     if not folder.exists():
         staging = CACHE / uid
+        reuse_files(staging, q["files"], items, available)
         transfer(staging, q, sources)
         staging.rename(folder)
     else:
+        reuse_files(folder, q["files"], items, available, stage=downloader is not None)
         transfer(folder, q, sources)
     if uid in items and recipe:
         # Several backends share identical pinned files. Reinstalling on a
@@ -399,7 +423,7 @@ def start(uid, items, hw):
     if cost["rank"] or (not hw["unified"] and hw["gpuFree"] is None):
         return "Installed · check free RAM and GPU memory, then Start from Library"
     item["variant"] = cost["variant"]
-    folder = DATA / uid
+    folder = volumes.location(uid,DATA/uid,strict=True)
     status("Verifying local files…")
     for name, size, digest in item["files"]:
         if not verify(folder / Path(name).name, size, digest):

@@ -1,5 +1,7 @@
 """Durable, single-consumer transfers with validated byte ranges and independent controls."""
+import volumes
 
+import errno
 import fcntl
 import hashlib
 import http.client
@@ -7,6 +9,8 @@ import os
 import re
 import shutil
 import signal
+import stat
+import tempfile
 import time
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -20,6 +24,7 @@ import inventory
 import local_models
 import scout
 import telemetry
+import trending
 import workloads
 
 ACTIVE = ("checking", "downloading", "pausing", "cancelling", "committing")
@@ -84,7 +89,7 @@ def snapshot():
 
 
 def cached_request(key, repo, revision, index, recipe="", fingerprint="", target="Auto"):
-    if not re.fullmatch("popular|[a-f0-9]{16}", key) or not catalog.REPO.fullmatch(repo):
+    if not re.fullmatch("popular|trending|[a-f0-9]{16}", key) or not catalog.REPO.fullmatch(repo):
         raise ValueError("Invalid catalog selection")
     data = catalog.read(catalog.CACHE / (key + ".json"), {})
     row = next(
@@ -97,6 +102,7 @@ def cached_request(key, repo, revision, index, recipe="", fingerprint="", target
     )
     if not row or not 0 <= int(index) < len(row["quants"]):
         raise ValueError("Refresh the catalog to select this model")
+    trending.apply([row])
     q = row["quants"][int(index)]
     if (
         fingerprint
@@ -112,7 +118,12 @@ def spec_files(spec):
     return spec["row"]["quants"][0]["files"]
 
 
-def enqueue(spec):
+def identity(spec):
+    pairs = sorted((size, digest) for _, size, digest in spec_files(spec))
+    return inventory.key_for([pairs, spec.get("repair", "")])
+
+
+def validate_spec(spec):
     files = spec_files(spec)
     if (
         not files
@@ -122,7 +133,6 @@ def enqueue(spec):
         )
     ):
         raise ValueError("A complete checksum manifest is required")
-    identity = sorted((size, digest) for name, size, digest in files)
     if "npu" in spec:
         title = local_models.bundle_info(spec["npu"])["title"] + " · NPU"
     else:
@@ -130,7 +140,12 @@ def enqueue(spec):
         if not row["public"] or row["gated"]:
             raise ValueError("Restricted model")
         title = row.get("title", row["repo"]) + " · " + row["quants"][0]["label"]
-    key = inventory.key_for([identity, spec.get("repair", "")])
+    return files, inventory.label(title)
+
+
+def enqueue(spec):
+    files, title = validate_spec(spec)
+    key = identity(spec)
     with guard("index"):
         records = jobs()
         existing = next((r for r in records if r["id"] == key), None)
@@ -143,7 +158,7 @@ def enqueue(spec):
         records.append(
             dict(
                 id=key,
-                title=inventory.label(title),
+                title=title,
                 state="queued",
                 created=time.time(),
                 queuedAt=time.time(),
@@ -182,6 +197,15 @@ def control(key, action):
             job.update(state="queued", queuedAt=time.time(), message="Queued", speed=0, eta=None)
         elif action == "cancel" and state in PENDING + ("checking", "downloading", "pausing"):
             job.update(state="cancelling", message="Cancelling", speed=0, eta=None)
+        elif action in ("earlier", "later") and state == "queued":
+            position = records.index(job)
+            direction = -1 if action == "earlier" else 1
+            for index in range(position + direction, len(records) if direction > 0 else -1, direction):
+                if records[index]["state"] == "queued":
+                    records[position], records[index] = records[index], records[position]
+                    break
+            else:
+                raise ValueError("Queue order changed · refresh")
         elif action == "clear" and state in FINAL:
             records.remove(job)
             (root() / (key + ".json")).unlink(missing_ok=True)
@@ -209,6 +233,68 @@ def validate_range(src, offset, size):
         if header == f"bytes {offset}-{size - 1}/{size}":
             return offset
     raise ValueError("Invalid resume response · retry")
+
+
+def _file_state(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Invalid model file")
+    # Link counts and ctime can change as other names for the same inode are saved.
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _commit(folder, staged):
+    """Publish verified files under the Library lock. Never write through an old hard link."""
+    backup = None
+    changed = []
+    try:
+        for part, dest, incoming, original in staged:
+            if incoming is None or _file_state(dest) != original or _file_state(part) != incoming:
+                raise ValueError("Model files changed during download · retry")
+            if len(staged) == 1:
+                part.replace(dest)
+                return
+            if backup is None:
+                backup = Path(tempfile.mkdtemp(dir=folder, prefix=".scout-rollback-"))
+            old = backup / dest.name
+            changed.append((part, dest, incoming, original, old))
+            if original is not None:
+                try:
+                    os.link(dest, old, follow_symlinks=False)
+                except OSError as exc:
+                    if exc.errno not in (errno.EOPNOTSUPP, errno.EPERM, errno.EMLINK):
+                        raise
+                    # Removable drives may not support hard links.
+                    dest.rename(old)
+            part.replace(dest)
+    except BaseException:
+        if backup is None:
+            raise
+        failed = False
+        for part, dest, incoming, original, old in reversed(changed):
+            try:
+                current = _file_state(dest)
+                if current == incoming:
+                    if _file_state(part) is not None:
+                        failed = True
+                        continue
+                    dest.rename(part)  # keep the verified bytes for Resume
+                    current = None
+                if current is None and original is not None and _file_state(old) == original:
+                    old.rename(dest)
+                elif current != original:
+                    failed = True
+            except (OSError, ValueError):
+                failed = True
+        if failed:
+            raise ValueError(f"Repair interrupted · inspect originals in {backup.name}")
+        shutil.rmtree(backup)
+        raise
+    if backup is not None:
+        shutil.rmtree(backup)
 
 
 class Transfer:
@@ -239,15 +325,21 @@ class Transfer:
         )
 
     def fetch(self, url, part, name, size, digest, done, total):
-        if part.is_symlink() or (part.exists() and not part.is_file()):
+        try:
+            initial = part.lstat()
+        except FileNotFoundError:
+            initial = None
+        if initial and not stat.S_ISREG(initial.st_mode):
             raise ValueError("Unsafe partial file")
-        offset = part.stat().st_size if part.exists() else 0
+        offset = initial.st_size if initial else 0
         if offset >= size:
             if scout.verify(part, size, digest):
                 return
             part.unlink()
             offset = 0
-        headers = {"User-Agent": "ModelScout/3.0", "Accept-Encoding": "identity"}
+        if offset and initial.st_nlink > 1:
+            raise ValueError("Cannot resume into a shared file · cancel and retry")
+        headers = {"User-Agent": catalog.USER_AGENT, "Accept-Encoding": "identity"}
         if offset:
             headers["Range"] = f"bytes={offset}-"
         self.progress(done + offset, total, True)
@@ -263,13 +355,17 @@ class Transfer:
                 if not offset and part.exists():
                     part.unlink()
                 h = hashlib.sha256()
-                if offset:
-                    with part.open("rb") as old:
-                        while block := old.read(4 * 1024**2):
+                count = offset
+                with part.open("r+b" if offset else "xb") as dst:
+                    if offset:
+                        # Recheck the opened file after waiting for the remote response.
+                        opened = os.fstat(dst.fileno())
+                        if (opened.st_nlink != 1 or opened.st_size != offset
+                                or not os.path.samestat(opened, initial)):
+                            raise ValueError("Partial file changed · retry")
+                        while block := dst.read(4 * 1024**2):
                             h.update(block)
                             self.progress(done + offset, total)
-                count = offset
-                with part.open("ab" if offset else "xb") as dst:
                     read = getattr(src, "read1", src.read)
                     while block := read(1024**2):
                         count += len(block)
@@ -291,53 +387,73 @@ class Transfer:
             signal.signal(signal.SIGALRM, previous)
 
     def download(self, folder, q, sources):
-        if folder.is_symlink():
+        if folder.is_symlink() or folder.parent.is_symlink():
             raise ValueError("Invalid install directory")
         folder.mkdir(mode=0o700, exist_ok=True)
+        names = {Path(name).name for name, _, _ in q["files"]}
+        if (len(names) != len(q["files"]) or names.intersection({"", "..", "download.part"})
+                or any(name.startswith(".scout-") for name in names)):
+            raise ValueError("Incomplete or conflicting files")
         todo = []
         done = 0
         total = q["size"]
         need = 0
+        sizes = {}
         for record, source in zip(q["files"], sources, strict=True):
             name, size, digest = record
             dest = folder / Path(name).name
-            if dest.is_symlink():
-                raise ValueError("Invalid model file")
+            original = _file_state(dest)
             if scout.verify(dest, size, digest):
                 done += size
                 continue
             part = folder / (".scout-" + digest + ".part")
+            if part in sizes:
+                if sizes[part] != size:
+                    raise ValueError("Conflicting sizes for identical content")
+                need += size
+                todo.append((record, source, dest, original, part, True))
+                continue
+            sizes[part] = size
             legacy = folder / "download.part"
             if not part.exists() and scout.verify(legacy, size, digest):
                 legacy.rename(part)
             saved = part.stat().st_size if inventory.normal(part) else 0
             need += max(0, size - saved) if saved <= size else size
-            todo.append((record, source, dest, part))
+            todo.append((record, source, dest, original, part, False))
         if need and shutil.disk_usage(folder).free < need + catalog.GIB:
             raise ValueError("Not enough disk for remaining files plus 1 GiB")
         staged = []
-        for (name, size, digest), (repo, sha), dest, part in todo:
-            url = catalog.HF + repo + "/resolve/" + sha + "/" + quote(name)
-            self.fetch(url, part, name, size, digest, done, total)
-            if name.lower().endswith(".gguf"):
-                with part.open("rb") as f:
-                    if f.read(4) != b"GGUF":
-                        part.unlink()
-                        raise ValueError("Invalid GGUF header")
-            staged.append((part, dest))
-            done += size
-            self.progress(done, total, True)
-        # Pause/cancel must leave the original installation untouched, even during repairs.
-        update(self.key, "committing", done=total, speed=0, eta=None, message="Saving to Library")
-        for part, dest in staged:
-            part.replace(dest)
+        copies = (tempfile.TemporaryDirectory(dir=folder, prefix=".scout-copies-")
+                  if len(todo) > len(sizes) else nullcontext())
+        with copies as scratch:
+            for (name, size, digest), (repo, sha), dest, original, part, duplicate in todo:
+                if duplicate:
+                    import storage
+                    # Resume by digest, but publish one independent file per destination.
+                    copy = Path(scratch) / dest.name
+                    storage.copy_part(part, copy, digest, lambda _: self.progress(done, total))
+                    part = copy
+                else:
+                    url = catalog.HF + repo + "/resolve/" + sha + "/" + quote(name)
+                    self.fetch(url, part, name, size, digest, done, total)
+                if name.lower().endswith(".gguf"):
+                    with part.open("rb") as f:
+                        if f.read(4) != b"GGUF":
+                            part.unlink()
+                            raise ValueError("Invalid GGUF header")
+                staged.append((part, dest, _file_state(part), original))
+                done += size
+                self.progress(done, total, True)
+            # Pause/cancel must leave the original installation untouched, even during repairs.
+            update(self.key, "committing", done=total, speed=0, eta=None, message="Saving to Library")
+            _commit(folder, staged)
 
 
 def cleanup(spec):
     """Only remove the worker's own partial files and uncommitted Scout staging files."""
     if "npu" in spec:
         meta = local_models.bundles()[spec["npu"]]
-        directory = catalog.DATA / "npu" / meta["repo"].split("/")[1]
+        directory = local_models.managed_location(meta,strict=True)
         staging = False
     else:
         row = spec["row"]
@@ -346,8 +462,9 @@ def cleanup(spec):
         )
         if not inventory.UID.fullmatch(uid):
             raise ValueError("Invalid install directory")
-        staging = not (catalog.DATA / uid).exists()
-        directory = (catalog.CACHE if staging else catalog.DATA) / uid
+        target=volumes.location(uid,strict=True)
+        staging=not target.exists()
+        directory=catalog.CACHE/uid if staging else target
     if directory.is_symlink() or directory.parent.is_symlink():
         return
     for name, size, digest in spec_files(spec):
@@ -488,3 +605,113 @@ def drain():
                         else "Transfer failed · check storage and retry"
                     )
                 update(job["id"], "error", force=True, speed=0, eta=None, message=message)
+
+
+def preview(spec, progress=None):
+    """Inspect local files before queuing. Only matching external candidates need hashing."""
+    files, title = validate_spec(spec)
+    match = ""
+    managed = {}
+    external = {}
+    if "npu" in spec:
+        key = spec["npu"]
+        meta = local_models.bundles()[key]
+        if (catalog.DATA/"removed"/("npu-"+key+".json")).exists():
+            raise ValueError("Restore the earlier copy from Library storage first")
+        local_models.managed_location(meta,strict=True)
+        folder = local_models.location(meta)
+        revision = meta["sha"]
+        source = meta["repo"]
+        license_id = "Pinned OpenVINO"
+        if not spec.get("repair") and local_models.complete(folder, files, allow_links=True):
+            match = "npu-" + key
+    else:
+        row = spec["row"]
+        source = row["repo"]
+        revision = row["sha"]
+        license_id = row.get("license", "")
+        kind = hardware.KINDS[row["group"]]
+        uid = spec.get("repair") or catalog.install_id(source, revision, files, kind)
+        if not inventory.UID.fullmatch(uid):
+            raise ValueError("Invalid install directory")
+        if (catalog.DATA/"removed"/(uid+".json")).exists():
+            raise ValueError("Restore the earlier copy from Library storage first")
+        folder = volumes.location(uid,strict=True)
+        if not folder.exists():
+            folder = catalog.CACHE / uid
+        items = scout.installed()
+        managed = catalog.local_files(items, catalog.DATA)
+        if not spec.get("repair"):
+            match = scout.matching_install(items, files, row["recipe"]) or ""
+            if not match and kind in ("chat", "vision"):
+                native = telemetry.native()
+                supported = native["gpu"] if spec.get("target") == "GPU" else native["cpu"]
+                if supported and (kind == "chat" or native["vision"]):
+                    found = inventory.external_match(files, kind, progress)
+                    if found:
+                        match = found.key
+        if not match:
+            external = inventory.by_hash(inventory.external_entries(), files)
+    if folder.is_symlink() or folder.parent.is_symlink():
+        raise ValueError("Invalid target directory")
+    destination = folder
+    while not destination.exists() and destination != destination.parent:
+        destination = destination.parent
+    parts = []
+    reusable = partial = copies = remaining = 0
+    legacy = folder / "download.part"
+    pending = set()
+    for filename, size, digest in files:
+        dest = folder / Path(filename).name
+        staged = folder / (".scout-" + digest + ".part")
+        left = size
+        status = "Download"
+        source_path=managed.get((size,digest))
+        if not match and source_path and not dest.exists() and source_path.stat().st_dev!=destination.stat().st_dev:
+            status="Local copy"
+            copies+=size
+            left=0
+        elif match or source_path or inventory.normal(dest, size):
+            status = "In Library" if match else "Reuse after verification"
+            reusable += size
+            left = 0
+        elif (size, digest) in pending or ((size, digest) in external and not dest.exists()):
+            status = "Local copy"
+            copies += size
+            left = 0
+        elif inventory.normal(staged) and staged.stat().st_size <= size:
+            saved = staged.stat().st_size
+            partial += saved
+            left -= saved
+            status = "Resume" if left else "Verify staged file"
+        elif legacy and inventory.normal(legacy, size):
+            legacy = None
+            status = "Verify staged file"
+            partial += size
+            left = 0
+        if left or status == "Verify staged file":
+            pending.add((size, digest))
+        remaining += left
+        parts.append(dict(name=filename, size=size, remaining=left, status=status))
+    free = shutil.disk_usage(destination).free
+    key = identity(spec)
+    existing = next((j for j in snapshot() if j["id"] == key and j["state"] not in FINAL), None)
+    need = remaining + copies
+    required = need + catalog.GIB if need else 0
+    return dict(
+        title=title,
+        source=source,
+        revision=revision,
+        license=license_id,
+        files=parts,
+        total=sum(f[1] for f in files),
+        remaining=remaining,
+        reusable=reusable,
+        copies=copies,
+        partial=partial,
+        free=free,
+        required=required,
+        fits=required <= free,
+        match=match,
+        existing=existing["state"] if existing else "",
+    )

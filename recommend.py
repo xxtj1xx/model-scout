@@ -18,11 +18,14 @@ def reason(row,q,hw,kind):
         return "No matching pipeline"
     if not q.get("files") or not all(re.fullmatch("[a-f0-9]{64}",f[2]) for f in q["files"]):
         return "No SHA-256"
+    if hw.get("gap") and row.get("arch") and (gap := hw["gap"](row["arch"])):
+        return gap
     if q["rank"] not in (0,1):
         return "Over budget"
     if (not hw["unified"] or q["device"]) and hw["gpuFree"] is None:
         return "GPU memory unknown"
-    if q.get("remaining",q["size"])+GIB>hw["disk"]:
+    remaining = q.get("remaining",q["size"])
+    if remaining and remaining+GIB>hw["disk"]:
         return "Not enough disk"
     return ""
 

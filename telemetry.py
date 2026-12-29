@@ -7,7 +7,9 @@ import subprocess
 import time
 from pathlib import Path
 
+import catalog
 import hardware
+import inventory
 
 SYS = Path("/sys/class")
 PROC = Path("/proc")
@@ -155,7 +157,8 @@ def sample(delay=0.18):
     start = counters()
     data = dict(**power(), **temperatures(), cpu=cpu_name(), threads=os.cpu_count() or 1)
     mem = hardware.meminfo()
-    data["available"] = mem.get("MemAvailable", 0)
+    # Graphics drivers keep freed buffers for reuse and return them under pressure.
+    data["available"] = min(mem.get("MemTotal", 0), mem.get("MemAvailable", 0) + mem.get("GPUReclaim", 0))
     data["total"] = mem.get("MemTotal", 0)
     data["reclaim"] = mem.get("GPUReclaim", 0)
     time.sleep(max(0, delay - (time.monotonic() - start["at"])))
@@ -165,8 +168,10 @@ def sample(delay=0.18):
     return data
 
 
-def native():
-    exe = shutil.which("llama-server")
+def native(runtime=None):
+    import runtime_health
+    runtime = runtime or inventory.small_json(catalog.state_dir() / "runtime.json", {}).get("active", "system")
+    exe = runtime_health.executable(runtime)
     result = dict(cpu=False, gpu="", vision=False, version="")
     if not exe:
         return result
@@ -184,20 +189,48 @@ def native():
             )
             return p.stdout[:256000]
 
-        help_text = run("--help")
-        if not all(
-            flag in help_text
-            for flag in ("--device", "--offline", "--api-key-file", "--no-webui", "--host")
+        # Device memory is dynamic. Only the binary's supported options and version are cached.
+        path = catalog.CACHE / ("native-flags-" + runtime + ".json")
+        stamp = inventory.fingerprint(Path(exe))
+        cache = inventory.small_json(path, {})
+        options = cache.get("options", {})
+        flags = ("vision", "reasoning", "unix", "batchThreads", "poll", "pollBatch", "lazy", "mtp", "cpuRange")
+        if (
+            cache.get("stamp") != stamp
+            or not isinstance(options, dict)
+            or not all(isinstance(options.get(k), bool) for k in flags)
+            or not isinstance(options.get("version"), str)
+            or not isinstance(options.get("build"), str)
         ):
-            return result
-        result.update(
-            cpu=True,
-            vision="--mmproj " in help_text,
-            reasoning="--reasoning " in help_text,
-            unix="UNIX socket" in help_text,
-        )
-        match = re.search(r"(?im)^version:\s*([a-z0-9._-]{1,40})", run("--version"))
-        result["version"] = match[1] if match else ""
+            help_text = run("--help")
+            if not all(
+                flag in help_text
+                for flag in ("--device", "--offline", "--api-key-file", "--no-webui", "--host")
+            ):
+                return result
+            options = dict(
+                vision="--mmproj " in help_text,
+                reasoning="--reasoning " in help_text,
+                unix="UNIX socket" in help_text,
+                batchThreads="--threads-batch " in help_text,
+                poll="--poll " in help_text,
+                pollBatch="--poll-batch " in help_text,
+                lazy="--lazy-mode " in help_text,
+                mtp="draft-mtp" in help_text,
+                cpuRange="--cpu-range " in help_text and "--cpu-range-batch " in help_text,
+            )
+            version_text = run("--version")
+            match = re.search(r"(?im)^version:\s*([a-z0-9._-]{1,40})", version_text)
+            options["version"] = match[1] if match else ""
+            build = re.search(r"(?i)\bbuild\s+(\d+)\b", version_text)
+            options["build"] = build[1] if build else options["version"] if options["version"].isdigit() else ""
+            try:
+                catalog.save(path, dict(stamp=stamp, options=options))
+            except OSError:
+                pass
+        result.update(runtime=runtime, stamp=stamp)
+        result.update({k: options[k] for k in (*flags, "version", "build")})
+        result["cpu"] = True
         listing = run("--list-devices")
         device = re.search(r"^\s*((?:Vulkan|CUDA|ROCm|HIP|SYCL)\d+):(.+)$", listing, re.M)
         if device:
@@ -211,13 +244,45 @@ def native():
     return result
 
 
-def overview(hw=None):
+def display_device(refresh=False):
+    """Reuse the OpenVINO probe briefly on display-only scans. Runs always probe directly."""
     import local_models
 
+    path = catalog.CACHE / "npu-capability.json"
+    data = inventory.small_json(path, {})
+    when = data.get("at", 0)
+    info = data.get("device", {})
+    if (
+        not refresh
+        and isinstance(when, (float, int))
+        and 0 <= time.time() - when < 60
+        and isinstance(info, dict)
+        and isinstance(info.get("name"), str)
+        and isinstance(info.get("ready"), bool)
+        and isinstance(info.get("whisper"), bool)
+    ):
+        return info
+    device = local_models.probe()
+    try:
+        catalog.save(path, dict(at=time.time(), device=device))
+    except OSError:
+        pass
+    return device
+
+
+def overview(hw=None, *, display=False, refresh=False):
+    import local_models
+    import maintenance
+    import vitals
+
     hw = hardware.profile() if hw is None else hw
-    return dict(
+    engine, sensors = native(), sample()
+    if hw["unified"] and engine.get("free") is not None:
+        engine["free"] = min(engine["capacity"], engine["free"] + sensors["reclaim"])
+    return vitals.configure(dict(
         hardware.summary(hw),
-        local=local_models.inventory(hw["free"]),
-        sensors=sample(),
-        native=native(),
-    )
+        local=local_models.inventory(hw["free"], display_device(refresh) if display else None),
+        coolMode=maintenance.settings()["coolMode"],
+        sensors=sensors,
+        native=engine,
+    ))
