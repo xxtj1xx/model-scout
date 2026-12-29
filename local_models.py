@@ -11,6 +11,7 @@ from pathlib import Path
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 import catalog
+import volumes
 from catalog import DATA, GIB
 
 STACK = Path.home() / "Work/pi-model-stack"
@@ -80,7 +81,7 @@ print(json.dumps([c.get_property(device,'FULL_DEVICE_NAME'),hasattr(genai,'LLMPi
             whisper=bool(whisper and shutil.which("ffmpeg")),
         )
     except (OSError, sp.SubprocessError, ValueError):
-        return dict(name=name, ready=False)
+        return dict(name=name, ready=False, whisper=False)
 
 
 def complete(folder, files, allow_links=False):
@@ -107,11 +108,33 @@ def hf_root():
     return Path(os.environ.get("HF_HUB_CACHE") or home / "hub")
 
 
+def managed_location(spec,*,strict=False):
+    folder=DATA/"npu"/spec["repo"].split("/")[1]
+    key=next((key for key,item in bundles().items() if item==spec),None)
+    return volumes.location("npu-"+key,folder,strict=strict) if key else folder
+
+
+def pi_location(name):
+    # The Pi stack can relocate a whole bundle to removable storage.
+    # Keep individual files subject to the normal no-symlink checks.
+    path = NPU / name
+    if path.is_symlink():
+        try:
+            target = path.resolve(strict=True)
+        except (RuntimeError, OSError):
+            return path
+        if target.name == name and target.parent.name == "npu":
+            return target
+    return path
+
+
 def location(spec):
     name = spec["repo"].split("/")[1]
+    target=managed_location(spec)
+    if target!=DATA/"npu"/name:return target
     for folder in (
-        DATA / "npu" / name,
-        NPU / name,
+        target,
+        pi_location(name),
         hf_root() / ("models--" + spec["repo"].replace("/", "--")) / "snapshots" / spec["sha"],
     ):
         if complete(folder, spec["files"], allow_links=True):
@@ -119,8 +142,9 @@ def location(spec):
     return DATA / "npu" / name
 
 
-def inventory(free):
-    device = probe()
+def inventory(free, device=None):
+    if device is None:
+        device = probe()
     options = []
     for key, spec in bundles().items():
         folder = location(spec)
@@ -157,11 +181,13 @@ def inventory(free):
 
 def install(key, download, *, repair=False):
     spec = bundles()[key]
+    if (DATA/"removed"/("npu-"+key+".json")).exists():
+        raise ValueError("Restore the earlier copy from Library storage first")
     files = spec["files"]
     folder = location(spec)
     if complete(folder, files, allow_links=True) and not repair:
         return "Already downloaded · ready in NPU"
-    if folder.parent != DATA / "npu" or folder.parent.is_symlink() or folder.is_symlink():
+    if folder != managed_location(spec,strict=True) or folder.parent.is_symlink() or folder.is_symlink():
         raise ValueError("External OpenVINO models are read-only")
     catalog.revision_info(spec["repo"], spec["sha"])
     folder.parent.mkdir(parents=True, exist_ok=True)
@@ -174,9 +200,11 @@ def install(key, download, *, repair=False):
 
 
 def generate(folder, cache):
-    import openvino_genai as genai
+    from npu_worker import load_pipeline
 
-    pipe = genai.LLMPipeline(folder, "NPU", MAX_PROMPT_LEN=4096, MIN_RESPONSE_LEN=1024, CACHE_DIR=cache)
+    pipe, device = load_pipeline(folder, cache, True)
+    if device == "CPU":
+        print("[NPU compilation failed, using local CPU]")
     prompt = (
         "<|im_start|>user\n"
         + sys.stdin.read()

@@ -169,7 +169,7 @@ def for_catalog(hw, native, target="Auto"):
         for kind in ("chat", "vision"):
             if kind == "vision" and not native["vision"]:
                 continue
-            runtimes.setdefault(kind, dict(native=True, backend="llama.cpp"))
+            runtimes.setdefault(kind, dict(native=True, backend="llama.cpp", lazy=bool(native.get("lazy"))))
     override = {}
     if target == "CPU" or (not hw["gpuRam"] and target == "Auto"):
         override.update(unified=True, gpuRam=0, gpuFree=None)
@@ -187,7 +187,8 @@ def plan(hw, row, q, specs):
     engine = hw.get("runtimes", {}).get(KINDS[row["group"]], {}) if "group" in row else {}
     if isinstance(engine, dict) and engine.get("native"):
         # The native runner fixes a single 4K context and reserves system RAM.
-        host = native_bytes(q["size"])
+        # llama.cpp streams a large lookup table from disk instead of loading it.
+        host = native_bytes(q["size"] - (q.get("lazy", 0) if engine.get("lazy") else 0))
         gpu = 0
         reserve = min(RESERVE, hw["total"] // 5)
         if hw.get("target") == "GPU":

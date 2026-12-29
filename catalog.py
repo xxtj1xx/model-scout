@@ -1,4 +1,5 @@
-"""Public metadata only. No weight URLs are opened by the catalog."""
+"""Public metadata only. No weights are read by the catalog. trending.py reads some file headers."""
+import volumes
 
 import concurrent.futures as futures
 import hashlib
@@ -14,6 +15,8 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 ROOT = Path(__file__).resolve().parent
+VERSION = json.loads((ROOT / "manifest.json").read_text())["version"]
+USER_AGENT = "ModelScout/" + VERSION
 DATA = ROOT / "data"
 HF = "https://huggingface.co/"
 GIB = 1 << 30
@@ -51,7 +54,7 @@ def read(path, default=None):
 
 def get(route, **params):
     url = HF + route + ("?" + urlencode(params) if params else "")
-    req = Request(url, headers={"User-Agent": "ModelScout/3.0"})
+    req = Request(url, headers={"User-Agent": USER_AGENT})
     with urlopen(req, timeout=9) as response:
         body = response.read(4_000_001)
         if len(body) > 4_000_000:
@@ -328,6 +331,8 @@ def metadata(info, repo, group, task, quants, kv, basis):
         sha=info["sha"],
         kv=kv,
         basis=basis,
+        arch=str(gguf.get("architecture") or "")[:64],
+        params=min(10**14, max(0, int(gguf.get("total") or 0))),
         ctx=max(1, min(int(ctx), 32768)),
         gated=bool(info.get("gated")),
         license=license_id,
@@ -353,12 +358,12 @@ def local_files(items, root):
     for uid, item in items.items():
         if (
             not re.fullmatch("[a-f0-9]{16}", uid)
-            or (root / uid).is_symlink()
+            or volumes.location(uid,root/uid).is_symlink()
             or not isinstance(item, dict)
         ):
             continue
         for name, size, digest in item.get("files", []):
-            path = root / uid / Path(name).name
+            path = volumes.location(uid,root/uid) / Path(name).name
             try:
                 if digest and not path.is_symlink() and path.is_file() and path.stat().st_size == size:
                     index[size, digest] = path
@@ -371,13 +376,14 @@ def download_bytes(row, q, kind, available=None):
     # Estimate by size while browsing. The worker hashes files before reuse
     # and rechecks actual free space before opening any download.
     uid = install_id(row["repo"], row["sha"], q["files"], kind)
-    folder = DATA / uid
+    folder = volumes.location(uid,DATA/uid)
     if not folder.exists():
         folder = CACHE / uid
     if folder.is_symlink() or (not folder.is_dir() and not available):
         return q["size"]
     remaining = q["size"]
     partial = folder / "download.part"
+    credited = set()
     for name, size, digest in q["files"]:
         if available and (size, digest) in available:
             remaining -= size
@@ -386,13 +392,15 @@ def download_bytes(row, q, kind, available=None):
             chunk = folder / (".scout-" + digest + ".part")
             try:
                 if (
-                    chunk.is_file()
+                    chunk not in credited
+                    and chunk.is_file()
                     and not chunk.is_symlink()
                     and not (folder / Path(name).name).exists()
                 ):
                     size_on_disk = chunk.stat().st_size
                     if 0 < size_on_disk <= size:
                         remaining -= size_on_disk
+                        credited.add(chunk)
                         continue
             except OSError:
                 pass

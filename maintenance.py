@@ -1,4 +1,5 @@
 """Ownership checks, reversible removal and metadata-only update discovery."""
+import volumes
 
 import fcntl
 import json
@@ -48,14 +49,20 @@ def transfer_pending():
 
 def owned_folder(key):
     if key.startswith("npu-") and key[4:] in local_models.bundles():
-        return catalog.DATA / "npu" / local_models.bundles()[key[4:]]["repo"].split("/")[1]
+        return local_models.managed_location(local_models.bundles()[key[4:]],strict=True)
     if inventory.UID.fullmatch(key):
-        return catalog.DATA / key
+        return volumes.location(key,strict=True)
     raise ValueError("External library entries are read-only")
 
 
 def receipt_root():
     return catalog.DATA / "removed"
+
+
+def recovery(key):
+    if volumes.moved(key):
+        return owned_folder(key).parent/(".removed-"+key)
+    return receipt_root()/key
 
 
 def validate_folder(folder, files):
@@ -111,7 +118,7 @@ def remove(key, signature):
         if root.is_symlink():
             raise ValueError("Invalid recovery directory")
         root.mkdir(mode=0o700, exist_ok=True)
-        dest = root / key
+        dest = recovery(key)
         receipt = root / (key + ".json")
         if dest.exists() or receipt.exists():
             raise ValueError("Resolve the earlier removed copy first")
@@ -163,7 +170,7 @@ def receipt(key):
         or not isinstance(record["record"].get("port"), int)
     ):
         raise ValueError("Invalid Library recovery record")
-    validate_folder(receipt_root() / key, record.get("files"))
+    validate_folder(recovery(key), record.get("files"))
     return folder, path, record
 
 
@@ -173,7 +180,7 @@ def removed():
     for path in list(root.glob("*.json"))[:512]:
         try:
             _, _, item = receipt(path.stem)
-            parts = list((root / path.stem).iterdir())
+            parts = list(recovery(path.stem).iterdir())
             size = sum(p.stat().st_size for p in parts if p.stat().st_nlink == 1)
             result.append(
                 dict(key=path.stem, title=inventory.label(item["title"]), size=size, at=item["at"])
@@ -203,7 +210,7 @@ def restore(key):
             if any(item["port"] == entry["port"] for item in scout.installed().values()):
                 raise ValueError("Port already in use · cannot restore")
             items[key] = entry
-        source = receipt_root() / key
+        source = recovery(key)
         source.rename(folder)
         try:
             if index:
@@ -220,10 +227,11 @@ def purge(key, confirmed):
         _, path, info = receipt(key)
         if confirmed != str(info["at"]):
             raise ValueError("Review this removal again")
-        folder = receipt_root() / key
+        folder = recovery(key)
         for p in folder.iterdir():
             p.unlink()
         folder.rmdir()
+        volumes.forget(key)
         path.unlink()
     return "Removed permanently"
 
@@ -266,6 +274,7 @@ def repair_spec(key):
             raise ValueError("Only Scout-managed models can be repaired")
         return dict(npu=key[4:], repair=key)
     _, _, item = record_for(key)
+    if item.get("imported"): raise ValueError("Replace damaged local files by importing the original again")
     group = hardware.KINDS.index(item["engine"])
     q = dict(
         label=item["label"],
@@ -297,6 +306,7 @@ def repair_spec(key):
 
 
 def update_candidates(key, item, hw):
+    if item.get("imported"):return []
     if item.get("recipe"):
         spec = dict(engines.recipes()).get(item["recipe"])
         if not spec:
@@ -398,7 +408,9 @@ def update_spec(key, revision):
 def settings():
     stored = inventory.small_json(catalog.state_dir() / "preferences.json", {})
     return dict(
-        autoUpdates=stored.get("autoUpdates") is True, online=stored.get("online", True) is True
+        autoUpdates=stored.get("autoUpdates") is True,
+        online=stored.get("online", True) is True,
+        coolMode=stored.get("coolMode") is True,
     )
 
 

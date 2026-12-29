@@ -1,4 +1,5 @@
 """Local model discovery. External stores are always read-only."""
+import volumes
 
 import fcntl
 import hashlib
@@ -88,10 +89,19 @@ class Model:
     issue: str = ""
     verified: bool = False
     alias_parts: list[Part] = field(default_factory=list, repr=False)
+    arch: str = ""
+    params: int = 0
+    lazy: int = 0
+    scanned: bool = False
+    mtp: bool = False
 
     @property
     def size(self):
         return sum(p.size for p in self.parts)
+
+    def resident(self, native):
+        """Bytes that must stay in memory. Lookup tables are read from disk as needed."""
+        return self.size - (self.lazy if native.get("lazy") else 0)
 
     @property
     def complete(self):
@@ -121,12 +131,14 @@ class Model:
             format=self.fmt,
             quant=self.quant,
             size=self.size,
+            streamed=self.lazy,
             uid=self.uid,
             npu=self.npu,
             repo=self.repo,
             revision=self.revision,
             signature=self.signature,
             managed=self.managed,
+            moved=volumes.moved(self.key) if self.managed else False,
             complete=self.complete,
             issue=self.issue,
             verified=self.verified,
@@ -186,7 +198,7 @@ def model_entries(items, root):
     for uid, item in list(items.items())[:MAX_MODELS]:
         if not UID.fullmatch(uid) or not isinstance(item, dict):
             continue
-        folder = root / uid
+        folder = volumes.location(uid,root/uid)
         if folder.is_symlink():
             continue
         try:
@@ -228,13 +240,15 @@ def model_entries(items, root):
 def local_entries():
     for key, spec in local_models.bundles().items():
         directory = local_models.location(spec)
-        managed = directory.parent == catalog.DATA / "npu"
-        if not directory.is_dir():
+        managed = directory == local_models.managed_location(spec)
+        if managed and (catalog.DATA/"removed"/("npu-"+key+".json")).exists():
+            continue
+        if not directory.is_dir() and not volumes.moved("npu-"+key):
             continue
         if managed and (directory.is_symlink() or directory.parent.is_symlink()):
             continue
         source = (
-            "Scout" if managed else "Pi" if directory.parent == local_models.NPU else "Hugging Face"
+            "Scout" if managed else "Pi" if directory == local_models.pi_location(spec["repo"].split("/")[1]) else "Hugging Face"
         )
         parts = []
         for name, size, digest in spec["files"]:
@@ -326,9 +340,9 @@ def file_kind(title, fmt):
     return "text"
 
 
-def loose_entries(source, root, *, hf=False):
+def loose_entries(source, root, *, hf=False, depth=7, minimum=0):
     checks = small_json(root / "checksums.json", {}) if source == "Pi" else {}
-    for directory, names in walk(root, 7):
+    for directory, names in walk(root, depth):
         rel = directory.relative_to(root).parts
         if hf:
             if len(rel) < 3 or not rel[0].startswith("models--") or rel[1] != "snapshots":
@@ -363,6 +377,8 @@ def loose_entries(source, root, *, hf=False):
             try:
                 size = target.stat().st_size
             except OSError:
+                continue
+            if size < minimum:
                 continue
             digest = target.name if hf and DIGEST.fullmatch(target.name) else ""
             check = checks.get(str(path.relative_to(root)))
@@ -468,9 +484,13 @@ def roots():
     yield "Local", home / "Models"
     yield "Local", home / "models"
     yield "Hugging Face", local_models.hf_root()
+    yield "LM Studio", home / ".lmstudio/models"
     yield "Ollama", Path(os.environ.get("OLLAMA_MODELS") or home / ".ollama/models")
     yield "Ollama", Path("/var/lib/ollama/.ollama/models")
     yield "Ollama", Path("/usr/share/ollama/.ollama/models")
+    import model_files
+    for source, folder in model_files.scan():
+        yield ("Scan", source), folder
 
 
 def external_entries(locations=None):
@@ -478,7 +498,12 @@ def external_entries(locations=None):
         if not root.is_absolute() or not root.is_dir():
             continue
         try:
-            if source == "Ollama":
+            if isinstance(source, tuple):
+                import model_files
+                for model in loose_entries(source[1], root, depth=0, minimum=model_files.MIN_FILE):
+                    model.scanned = True
+                    yield model
+            elif source == "Ollama":
                 yield from ollama_entries(root)
             else:
                 yield from loose_entries(source, root, hf=source == "Hugging Face")
@@ -487,6 +512,7 @@ def external_entries(locations=None):
 
 
 def discover(items=None, *, locations=None, include_local=True):
+    import model_files
     if items is None:
         items = {
             **small_json(catalog.DATA / "library.json", {}),
@@ -498,16 +524,22 @@ def discover(items=None, *, locations=None, include_local=True):
         yield from model_entries(items, catalog.DATA)
         if include_local:
             yield from local_entries()
-        yield from external_entries(locations)
+        # Known folders come first, so a model keeps its familiar source and key.
+        found = list(external_entries(locations))
+        model_files.join_shards(found)
+        yield from found
 
     results = {}
     identities = {}
+    copies = {}
     for model in entries():
         if len(results) >= MAX_MODELS:
             break
         if model.key in results:
             continue
         verified = True
+        if model.managed and volumes.moved(model.key) and model.parts[0].path.parent==catalog.CACHE/"unavailable"/model.key:
+            model.issue="Reconnect the model drive and rescan Library"
         for i, part in enumerate(model.parts):
             try:
                 actual = checked.get(fingerprint(part.path))
@@ -527,10 +559,20 @@ def discover(items=None, *, locations=None, include_local=True):
             previous.aliases.append(model.source + " · " + model.title)
             previous.alias_parts.extend(model.parts)
             continue
+        if model.complete and model.fmt == "GGUF":
+            # Copies on another drive have the same file names and exact sizes.
+            shape = (model.kind, tuple(sorted((p.path.name, p.size) for p in model.parts)))
+            previous = copies.get(shape)
+            if model.scanned and previous:
+                previous.aliases.append(model.source + " · " + display_path(model.parts[0].path.parent))
+                previous.alias_parts.extend(model.parts)
+                continue
+            copies.setdefault(shape, model)
         if model.complete:
             identities[identity] = model
         results[model.key] = model
-    return results
+    model_files.describe(list(results.values()))
+    return {k: m for k, m in results.items() if m.managed or m.arch not in model_files.HELPERS}
 
 
 def verify(model, progress=None):
@@ -602,7 +644,7 @@ def by_hash(models, wanted=()):
     return paths
 
 
-def external_match(files, kind):
+def external_match(files, kind, progress=None):
     """Resolve a whole-model match in place, including loose GGUFs with no manifest."""
     if kind not in ("chat", "vision"):
         return None
@@ -615,7 +657,7 @@ def external_match(files, kind):
         if any(p.digest and (p.size, p.digest) not in expected for p in model.parts):
             continue
         try:
-            verify(model)
+            verify(model, progress)
         except (ValueError, OSError):
             continue
         if sorted((p.size, p.digest) for p in model.parts) == expected:

@@ -1,5 +1,25 @@
 # Model Scout release notes
 
+## 3.2.0
+
+- Discover Pi NPU bundles relocated to external storage while keeping them read-only.
+
+- Save a project task from search, typing, dictation, a recording or a pipeline. Resume from Home or queue a local draft. Choose source files and inspect the exact excerpts.
+- Run original and proposed checks in isolated copies. Review a diff, select files, confirm the write and keep a private undo copy. Recheck when project files change. Inspect interrupted writes before recovery.
+- Compare two local models using five structured questions or the original files from an accepted fix. Direct CPU mode can run a verified GGUF via llama-completion. Use a result for a single new task.
+- Read project status in Pi with an optional token for one project. Follow local activity, paused jobs and disconnected storage from Home.
+- Transcribe recordings in one-minute segments and search timestamps. Edit up to five local pipeline steps and preview each input.
+- Find GGUF models anywhere in the home folder and on mounted drives. Read each file's header to size memory without lookup tables that llama.cpp streams from disk, check that the runtime supports the model, and rank general models by parameter count. Show models already running in another app.
+- Test every installed text model with one button. Record speed and nine answer checks, keep the reason when a model fails, and stop suggesting models that fail, answer poorly or are under 1B parameters.
+- Home names the best model for the machine even when it is already running or needs memory freed, next to what fits right now.
+- See the models trending on Hugging Face that this machine can run, on Home. Re-uploads count once, memory needs come from file headers, and models that cannot run are listed with the reason.
+- Open the panel as an ordinary window that tiles with other apps. Window Q&A uses the last window focused beside it.
+- Report the llama.cpp build and flag the known Inkling conflict on build 12359. Report NPU compilation fallback as CPU and exclude it from NPU verification.
+
+- Restore original files if a repair fails during replacement. Keep partial downloads independent of shared weights.
+- Launch split models with consistent shard names even when the lookup table comes from another quantization in the same directory.
+- Add local chat, project indexing, runtime diagnostics, calibration, a persistent work queue and optional integrations for Pi and paired machines.
+
 ## 3.0.0
 
 - Discover recommends installed models for a task and device. Auto checks current memory, heat, power, runtime availability and compatible benchmark history.

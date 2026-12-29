@@ -1,8 +1,8 @@
 # Model Scout compatibility and measurement guide
 
-Open **Hardware** and select **Rescan** after changing a driver, installing a package, or connecting power. Availability is probed on the local system. A visible model may be inventory-only if a runner, compatible format, or memory is missing.
+Open **Hardware** and select **Rescan** after changing a driver, installing a package, or connecting power. The dashboard can reuse a local NPU probe for 60 seconds. Rescan forces a new probe, and inference checks the runtime again before starting. Scout caches supported llama.cpp flags and the version until the executable changes. Available GPU memory is queried separately. A visible model may be inventory-only if a runner, compatible format, or memory is missing.
 
-![Hardware status and compatibility checks in the Omarchy shell](docs/hardware.png)
+![Hardware status, shown with sample data](docs/hardware.png)
 
 ## Runtime matrix
 
@@ -59,9 +59,12 @@ The temporary Playground server uses a private Unix socket where supported, othe
 - A native session uses a single 4096-token context. The persistent server uses the catalog context, capped at 32768. The catalog estimates KV memory from available architecture metadata or a labeled approximation. A container can therefore require a different amount of memory from Playground.
 - Shared GPU memory is counted within system memory. On discrete GPUs Scout also checks the free VRAM budget. Native text estimates include weight overhead and workspace. With a measured run, reported process RSS and GPU buffers can raise the estimate. A compatible installed runtime is still required.
 - At 85 °C, detected throttling or low battery, Auto favors economical routes. A reading of 92 °C or more, active thermal throttling, or a discharging battery at 5% or below blocks a new Playground or benchmark run. These are Scout's scheduling choices.
+- **Cool mode** adds a 78 °C admission check using available CPU, GPU and NPU readings. The setting limits llama.cpp generation threads to two and also limits batch threads and disables polling when supported. The system power profile stays unchanged. This check cannot limit the temperature of an active run. Turning Cool mode on or off separates native CPU and GPU benchmark histories for routing.
 - The fixed generation test measures response rate and first-token latency after loading. Native results use streaming response timing and the runtime token count. OpenVINO uses GenAI performance metrics. Backends tokenize differently. Repeated results vary with memory load, compilation cache, power and other applications.
 - Peak process RAM is Linux high-water RSS. GPU buffers are reported allocations found in llama.cpp logs. These can share physical memory. Battery watts average whole-machine readings before and after a run while discharging. They are a rough efficiency hint. The temperature is a CPU reading after the test. Missing measurements are shown with a dash.
 - **GT awake** is time outside graphics idle on a supported Intel device. Direct GPU busy counters have a separate **GPU load** label. NPU activity uses driver counters when available.
+- Repeated runs reload the worker each time. Scout takes the median generation speed, first-token time, token count, duration, load time and reported wattage. It retains the highest process memory, GPU buffers and end-of-run temperature reading. Answer counts are summed. Only a complete series for an unchanged model, device and runtime enters history.
+- A task default wins among eligible routes. Without a default, private comparison results add a bounded adjustment for that task. The votes use verified file signatures. Unverified or replaced weights cease to receive the stored adjustment. Fastest measured uses measured speeds, and Battery saver follows the efficiency policy.
 - The three short answer checks score an expected conclusion and exact-format compliance separately. The small checks help spot obvious failures. Evaluate performance on your own prompts before choosing a daily model.
 
 ## Verification scope
