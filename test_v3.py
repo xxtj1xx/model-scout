@@ -1,5 +1,6 @@
 """Model Scout integration tests using temporary libraries and loopback-only HTTP."""
 
+import errno
 import json
 import os
 import subprocess
@@ -271,6 +272,20 @@ class LibraryTests(Isolated):
         self.assertFalse(inventory.by_hash([model]))
         self.assertEqual(maintenance.repair_spec(UID)["repair"], UID)
 
+    def test_pi_npu_relocated_bundle_stays_external(self):
+        spec = dict(repo="Example/NPU", sha=REV, files=[file_record()])
+        with patch.object(local_models, "MODELS", {"4": spec}):
+            path = self.write(self.home / "drive/npu/NPU/model.gguf", WEIGHTS)
+            local_models.NPU.mkdir(parents=True, exist_ok=True)
+            (local_models.NPU / "NPU").symlink_to(path.parent)
+            model = self.one()
+            self.assertEqual(model.source, "Pi")
+            self.assertFalse(model.managed)
+            self.assertEqual(model.parts[0].path, path)
+            path.unlink()
+            path.symlink_to(self.write(self.home / "outside", WEIGHTS))
+            self.assertEqual(inventory.discover(), {})
+
     def test_npu_discovery_prefers_managed_and_constrains_links(self):
         spec = dict(repo="Example/NPU", sha=REV, files=[file_record()])
         with patch.object(local_models, "MODELS", {"4": spec}):
@@ -534,6 +549,158 @@ class TransferTests(Isolated):
             self.assertEqual(self.job()["state"], "complete", self.job())
             self.assertEqual(path.read_bytes(), WEIGHTS)
 
+    def test_repair_equal_digests_uses_one_partial_and_independent_files(self):
+        self.q = sample_row(file_record(name="one.gguf"), file_record(name="two.gguf"))["quants"][0]
+        first = self.managed(records=self.q["files"])
+        first.write_bytes(b"damaged")
+        second = first.with_name("two.gguf")
+        part = self.write(first.parent / self.part.name, WEIGHTS)
+        spec = maintenance.repair_spec(UID)
+        transfers.enqueue(spec)
+        with patch.object(transfers, "urlopen", side_effect=AssertionError("redundant download")):
+            transfers.drain()
+        self.assertEqual(self.job()["state"], "complete", self.job())
+        self.assertEqual(first.read_bytes(), WEIGHTS)
+        self.assertEqual(second.read_bytes(), WEIGHTS)
+        self.assertFalse(first.samefile(second))
+        self.assertFalse(part.exists())
+        self.assertEqual(set(first.parent.iterdir()), {first, second})
+
+    def test_repair_second_replace_failure_restores_shared_original_and_can_retry(self):
+        other = self.managed("a" * 16)
+        other.write_bytes(b"damaged shared bytes")
+        good_second = b"GGUFanother"
+        files = [file_record(), file_record(good_second, "two.gguf")]
+        self.q = sample_row(*files)["quants"][0]
+        first = self.managed(records=files)
+        first.unlink()
+        first.hardlink_to(other)
+        second = self.write(first.with_name("two.gguf"), b"original second")
+        marker = self.write(first.with_name("notes.txt"), b"leave alone")
+        for record, data in zip(files, (WEIGHTS, good_second)):
+            self.write(first.parent / (".scout-" + record[2] + ".part"), data)
+        key = transfers.enqueue(maintenance.repair_spec(UID))
+        replace = os.replace
+
+        def fail_second(src, dst):
+            if Path(dst) == second:
+                self.assertEqual(first.read_bytes(), WEIGHTS)
+                raise OSError("simulated storage failure")
+            replace(src, dst)
+
+        with patch.object(os, "replace", side_effect=fail_second) as calls:
+            transfers.drain()
+        self.assertTrue(any(Path(c.args[1]) == second for c in calls.call_args_list))
+        self.assertEqual(self.job()["state"], "error")
+        self.assertTrue(first.samefile(other))
+        self.assertEqual(first.read_bytes(), b"damaged shared bytes")
+        self.assertEqual(second.read_bytes(), b"original second")
+        self.assertEqual(marker.read_bytes(), b"leave alone")
+        with patch.object(transfers, "urlopen", side_effect=AssertionError("lost verified bytes")):
+            transfers.control(key, "resume")
+            transfers.drain()
+        self.assertEqual(self.job()["state"], "complete", self.job())
+        self.assertEqual(first.read_bytes(), WEIGHTS)
+        self.assertEqual(second.read_bytes(), good_second)
+        self.assertEqual(other.read_bytes(), b"damaged shared bytes")
+        self.assertEqual(set(first.parent.iterdir()), {first, second, marker})
+
+    def test_failed_repair_does_not_publish_reused_or_new_files(self):
+        other = self.managed("b" * 16)
+        files = [file_record(), file_record(b"GGUFmissing", "two.gguf")]
+        self.q = sample_row(*files)["quants"][0]
+        first = self.managed(records=files)
+        first.unlink()
+        key = transfers.enqueue(maintenance.repair_spec(UID))
+        with patch.object(transfers, "urlopen", side_effect=TimeoutError):
+            transfers.drain()
+        self.assertEqual(self.job()["state"], "error")
+        self.assertFalse(first.exists())
+        self.assertFalse(first.with_name("two.gguf").exists())
+        transfers.control(key, "cancel")
+        transfers.drain()
+        self.assertEqual(list(first.parent.iterdir()), [])
+        self.assertEqual(other.read_bytes(), WEIGHTS)
+
+    def test_resume_never_appends_to_another_models_inode(self):
+        source = self.managed()
+        source.write_bytes(WEIGHTS[:100])
+        self.folder.mkdir()
+        self.part.hardlink_to(source)
+        transfers.enqueue(self.spec)
+        with patch.object(transfers, "urlopen") as request:
+            request.return_value = BytesIO(WEIGHTS[100:])
+            request.return_value.status = 206
+            request.return_value.headers = {"Content-Range": f"bytes 100-{len(WEIGHTS)-1}/{len(WEIGHTS)}"}
+            transfers.drain()
+        self.assertEqual(self.job()["state"], "error")
+        self.assertEqual(source.read_bytes(), WEIGHTS[:100])
+        request.assert_not_called()
+
+    def test_resume_rechecks_shared_partial_after_connect(self):
+        self.write(self.part, WEIGHTS[:100])
+        other = self.home / "other.gguf"
+
+        def connect(*args, **kwargs):
+            other.hardlink_to(self.part)
+            response = BytesIO(WEIGHTS[100:])
+            response.status = 206
+            response.headers = {"Content-Range": f"bytes 100-{len(WEIGHTS)-1}/{len(WEIGHTS)}"}
+            return response
+
+        transfers.enqueue(self.spec)
+        with patch.object(transfers, "urlopen", side_effect=connect):
+            transfers.drain()
+        self.assertEqual(self.job()["state"], "error")
+        self.assertEqual(other.read_bytes(), WEIGHTS[:100])
+
+    def test_missing_and_damaged_files_roll_back_on_drives_without_links(self):
+        folder = self.home / "drive"
+        files = [file_record(name=name) for name in ("a.gguf", "b.gguf", "c.gguf")]
+        q = sample_row(*files)["quants"][0]
+        a = self.write(folder / "a.gguf", b"old")
+        c = self.write(folder / "c.gguf", b"last")
+        partial = self.write(folder / self.part.name, WEIGHTS)
+        replace = os.replace
+
+        def fail_last(src, dst):
+            if Path(dst) == c:
+                raise OSError("simulated failure")
+            replace(src, dst)
+
+        with (patch.object(transfers, "update"), patch.object(os, "replace", side_effect=fail_last),
+              patch.object(os, "link", side_effect=OSError(errno.EOPNOTSUPP, "no hard links")),
+              self.assertRaisesRegex(OSError, "simulated failure")):
+            transfers.Transfer(UID).download(folder, q, [(REPO, REV)] * 3)
+        self.assertEqual(set(folder.iterdir()), {a, c, partial})
+        self.assertEqual(a.read_bytes(), b"old")
+        self.assertEqual(c.read_bytes(), b"last")
+        self.assertEqual(partial.read_bytes(), WEIGHTS)
+
+    def test_rollback_preserves_concurrent_edits_and_recovery_copy(self):
+        folder = self.home / "models"
+        files = [file_record(name=name) for name in ("first.gguf", "last.gguf")]
+        q = sample_row(*files)["quants"][0]
+        first = self.write(folder / "first.gguf", b"original")
+        last = self.write(folder / "last.gguf", b"unchanged")
+        self.write(folder / self.part.name, WEIGHTS)
+        replace = os.replace
+
+        def external_edit(src, dst):
+            if Path(dst) == last:
+                self.write(self.home / "edit", b"external edit").rename(first)
+                raise OSError("simulated failure")
+            replace(src, dst)
+
+        with (patch.object(transfers, "update"), patch.object(os, "replace", side_effect=external_edit),
+              self.assertRaisesRegex(ValueError, "inspect originals") as failure):
+            transfers.Transfer(UID).download(folder, q, [(REPO, REV)] * 2)
+        backup, = folder.glob(".scout-rollback-*")
+        self.assertIn(backup.name, str(failure.exception))
+        self.assertEqual((backup / first.name).read_bytes(), b"original")
+        self.assertEqual(first.read_bytes(), b"external edit")
+        self.assertEqual(last.read_bytes(), b"unchanged")
+
     def test_rejects_corrupt_bytes_and_oversize_before_commit(self):
         key = transfers.enqueue(self.spec)
         with loopback(WEIGHTS[:-2] + b"hz") as server:
@@ -658,7 +825,7 @@ class RouteTests(Isolated):
     def test_history_persists_only_metrics(self):
         self.record(self.model, "GPU", 61)
         data = routing.history()[0]
-        self.assertEqual((data["correct"], data["exact"]), (3, 3))
+        self.assertEqual((data["correct"], data["exact"]), (len(inference.CHECKS),) * 2)
         raw = (self.cache / "benchmarks.json").read_text()
         self.assertNotIn("do not store", raw)
         self.assertNotIn("private text", raw)
@@ -873,7 +1040,7 @@ class MaintenanceTests(Isolated):
     def test_offline_mode_fails_closed_and_keeps_cached_browse(self):
         desk.command("preference", "autoUpdates", "on")
         desk.command("preference", "online", "off")
-        self.assertEqual(maintenance.settings(), {"autoUpdates": False, "online": False})
+        self.assertEqual(maintenance.settings(), {"autoUpdates": False, "online": False, "coolMode": False})
         catalog.save(self.cache / "popular.json", dict(schema=2, rows=[sample_row()], time=100))
         with (
             patch.object(catalog, "get", side_effect=AssertionError("network forbidden")),
