@@ -204,7 +204,35 @@ def fixture():
             message="Paused",
         )
     ]
+    for row in rows:
+        if row["group"]<2:
+            row.update(recommended=0,advice="Q4_K_M · fits with headroom")
+            row["quants"][0].update(contextHint=8192,speedHint=dict(tps=31.8,device="GPU",samples=2))
+            row["quants"][1]["smaller"]=0
+    for r in benchmarks:
+        r.update(mode="Balanced",system="6.18.2",runtime="12359",setup="abc12345")
+    hw.update(threads=4,limit=85,mode="Balanced")
+    stamp=1798000600
+    sensors.update(at=stamp,consumers=[dict(name=name,percent=v) for name,v in
+        [("foot",12.4),("quickshell",3.8),("pipewire",2.4),("firefox",1.2),("python3",0.6)]])
     board = dict(
+        trend=[dict(at=stamp-10*(30-i),cpuTemp=n,watts=round(n*.2,1),cpuLoad=i*1.1)
+            for i,n in enumerate([55,57,58,60,66,64,67,70,63,68,59,58,56,54,52,54,60,58,57,62,64,65,59,57,58,59,61,57,55,56])],
+        api=dict(active=False,pi=True),
+        tuning=dict(learn=False,keepSensors=True,bar=True,context=4096,kvCache="f16",speculative=False,memoryEnabled=False,smartRouting=False,observability=False),
+        regressions=[],
+        knowledge=[],
+        fleet=dict(peers=[],servePeers=False,fleetAuto=False),
+        pipelines=[dict(id="builtin-polish",title="Polish & Action Items",builtin=True,showInBar=True,steps=[dict(kind="prompt",persona="Editor",template="{{input}}",device="Auto",collection="",maxTokens=512)])],
+        studio=dict(ocrReady=True,clipReady=True,speechReady=True,media=[]),
+        adapters=dict(adapters=[],bindings={},datasets=[]),
+        jobs=[],
+        advisor=dict(candidates=[],suites=["coding","reasoning"]),
+        memory=dict(enabled=False,count=0,items=[]),
+        mcp=dict(mcpServers={}),
+        observability=dict(enabled=False,totalRuns=0,totalTokens=0,warmRate=0,errorRate=0,estimatedWh=0,models=[]),
+        profiles=dict(active="",profiles=[dict(id="coding-workstation",name="Coding Workstation",builtin=True)]),
+        packs=[dict(id="rust-systems-pack",title="Rust & Systems Audit Pack",description="Audit",builtin=True,installed=False)],
         hw=hw,
         models=models,
         usage=dict(managed=3 * GB, shared=0, external=12 * GB),
@@ -215,6 +243,9 @@ def fixture():
             "GPU": dict(balanced=gpu),
             "CPU": {},
         },
+        personal=dict(favorites=[], defaults={}, ratings={}, votes=0),
+        defaultOptions=dict(balanced=["npu-4", "smol", "code"], npu=["npu-4"], speech=["kokoro"]),
+        voteGoals=["balanced", "coding", "reasoning", "summarize", "vision", "private"],
         benchmarks=benchmarks,
         prefs=dict(autoUpdates=False, online=True),
         updates=dict(at=0, errors=0, rows=[]),
@@ -229,8 +260,10 @@ def fixture():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--screens", type=Path)
+    parser.add_argument("--case", action="append", default=[])
     parser.add_argument("--compact", action="store_true")
     parser.add_argument("--light", action="store_true")
+    parser.add_argument("--size", type=int, nargs=2, metavar=("WIDTH", "HEIGHT"), help="Try the size of a tile")
     args = parser.parse_args()
     if args.screens:
         args.screens.mkdir(exist_ok=True, parents=True)
@@ -239,11 +272,7 @@ def main():
         shutil.copytree(ROOT / "tests/panel", d, dirs_exist_ok=True)
         shutil.copytree(ROOT / "ui", d, dirs_exist_ok=True)
         panel = d / "ScoutPanel.qml"
-        text = (
-            panel.read_text()
-            .replace("import Quickshell.Wayland", "")
-            .replace('WlrLayershell.namespace:"io.github.xxtj1xx.model-scout"', "")
-        )
+        text = panel.read_text()
         aliases = dict(
             panel="card",
             input="search",
@@ -256,10 +285,19 @@ def main():
             playView="play",
             queueView="downloadsView",
             sampler="sample",
+            trendTest="trends",
             queueTest="queue",
             serverTest="library",
             settingsView="hardwareView",
             alertBox="confirmBody",
+            defaultTest="defaultPicker",
+            shelfTest="shelf",
+            homeTest="home",
+            arenaTest="arena",
+            managerTest="manager",
+            studioTest="studio",
+            workTest="work",
+            chatTest="chat",
         )
         text = text.replace(
             "    id: root\n",
@@ -267,6 +305,19 @@ def main():
         )
         panel.write_text(text)
         for name, aliases in {
+            "ChatView": {"workerTest":"worker","draftTest":"draft","pickerTest":"picker","selectionTest":"selection","customTest":"custom"},
+            "ArenaView": {"workerTest":"runner","selectorTest":"selector","graphTest":"chart"},
+            "StorageView": {"workerTest":"worker","targetTest":"target","sourceTest":"source","projectorTest":"projector"},
+            "ReviewView": {"micTest":"mic","requestTest":"request","goalTest":"goal"},
+            "TrialsView": {"requestTest":"worker"},
+            "FlowView": {"requestTest":"worker","inputTest":"input","templateTest":"templateBox","nameTest":"name"},
+            "WorkView": {"flowTest":"flows","trialsTest":"trials","reviewTest":"reviewView","projectsViewTest":"projectsView","jobsViewTest":"jobsView","tuneTest":"tune","runtimeTest":"runtime"},
+            "ProjectsView": {"requestTest":"request","queryTest":"query"},
+            "QueueView": {"requestTest":"request","promptsTest":"prompts"},
+            "TuneView": {"requestTest":"request"},
+            "RuntimeView": {"requestTest":"request"},
+            "StudioView": {"workerTest":"worker","selTest":"sel"},
+            "HomeView": {"traceTest":"trace"},
             "PlaygroundView": {
                 "promptBox": "prompt",
                 "workerTest": "worker",
@@ -276,7 +327,7 @@ def main():
                 "resultB": "second",
                 "picture": "image",
             },
-            "BenchView": {"workerTest": "runner", "pickerTest": "choice"},
+            "BenchView": {"workerTest": "runner", "testerTest": "tester", "pickerTest": "choice", "repeatTest": "repeatPicker"},
         }.items():
             p = d / (name + ".qml")
             p.write_text(
@@ -287,6 +338,14 @@ def main():
                     1,
                 )
             )
+        p = d / "PromptShelf.qml"
+        p.write_text(
+            p.read_text().replace(
+                "    id:shelf\n",
+                "    id:shelf\n    property alias workerTest: worker\n    property alias nameBox: name\n",
+                1,
+            )
+        )
         panel = d / "LibraryView.qml"
         panel.write_text(
             panel.read_text().replace(
@@ -316,8 +375,8 @@ def main():
             + json.dumps(fixture())
             + "\nvar screenshots="
             + json.dumps(str(args.screens.resolve()) if args.screens else "")
-            + "\nvar compact="
-            + json.dumps(args.compact)
+            + "\nvar size="
+            + json.dumps(args.size or ([752, 614] if args.compact else [1110, 910]))
         )
         runner = shutil.which("qmltestrunner") or "/usr/lib/qt6/bin/qmltestrunner"
         env = dict(
@@ -327,7 +386,7 @@ def main():
             QML_DISABLE_DISK_CACHE="1",
             QT_QUICK_CONTROLS_STYLE="Basic",
         )
-        cmd = [runner, "-import", tmp, "-input", tmp, "-maxwarnings", "80"]
+        cmd = [runner, "-import", tmp, "-input", tmp, "-maxwarnings", "80", *["ScoutPanel::test_"+case for case in args.case]]
         result = subprocess.run(cmd, env=env, timeout=120)
         raise SystemExit(result.returncode)
 
